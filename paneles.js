@@ -177,7 +177,8 @@ window.Panels = (() => {
   function testing(r) {
     if(r.analysisOnly){Lab.renderCase(r);return;}
     const u = new URL(Lab.joinURL(r.joinCode),location.href);
-    const service = Lab.getConnection?.().url;
+    const connection=Lab.getConnection();
+    const service=connection.bridge?'':connection.url;
     const hostname = service ? new URL(service, location.href).hostname.toLowerCase() : "";
     const loopback = hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "[::1]" || /^127\./.test(hostname);
     const shareLink = !!service && !loopback;
@@ -311,7 +312,7 @@ window.Panels = (() => {
   function inferenceBox(r,j) {
     const m=Lab.state.motor||{}, res=j?.result;
     if(j?.status==="done" && res) return figures(res,j,r);
-    let status = j?.message || m.message || "TRIBE v2 pendiente de autorización";
+    let status = j?.message || (local() ? "Aún no hay mapas calculados para esta ronda." : m.message || "El motor está pendiente de conexión.");
     if (m.enabled && !j) status="El motor está disponible. Compare las dos piezas para generar los mapas.";
     return '<div class="pn-notice"><strong>'+esc(status)+'</strong><p>El informe del taller puede consultarse con las respuestas disponibles.</p></div>';
   }
@@ -441,7 +442,9 @@ window.Panels = (() => {
     });
   }
   async function results(r, suppliedJob) {
-    let j=suppliedJob||jobs.get(r.id), jobId=r.analysisId||j?.id;
+    let j=suppliedJob||jobs.get(r.id);
+    if(r.analysisId && j?.id!==r.analysisId)j=null;
+    let jobId=r.analysisId||j?.id;
     const token=page(roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title));
     function paint() {
       if(!token.isConnected)return;
@@ -450,9 +453,14 @@ window.Panels = (() => {
       const exportButtons='<div class="pn-actions">'+button("download","Descargar informe HTML",true)+button("pdf","Imprimir o guardar PDF")+button("sync","Actualizar datos")+'</div>';
       token.classList.toggle("pn-mapreport",!!hasMaps);
       const review='<article data-id="report" class="pn-report">'+reportText(r,j)+'</article>';
-      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+(hasMaps?review+decisionBox+exportButtons:decisionBox+exportButtons+review)+(hasMaps?'':viewer(r,j))+colabTools()+material(r,j)+blindReview(r)+
+      const needsEngine=!jobId || (j && !["running","queued","done"].includes(j.status));
+      const cloudSlot=local() && needsEngine && window.NeuroCloud ? '<div data-id="cloud"></div>' : '';
+      const engineButton=needsEngine && Lab.state.motor?.enabled ? button("analyze",Lab.getConnection().bridge?"Calcular en este Mac":"Calcular con TRIBE v2",true) :
+        needsEngine && Lab.canConnectMac?.() ? button("pair","Conectar este Mac y calcular") : '';
+      const engineActions=(engineButton||cloudSlot)?'<section class="pn-box"><h2>Calcular los mapas de esta prueba</h2>'+cloudSlot+'<div class="pn-actions">'+engineButton+'</div><p data-id="engine-feedback" role="status"></p></section>':'';
+      const colab=colabTools();
+      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+engineActions+(needsEngine?colab:'')+(hasMaps?review+decisionBox+exportButtons:decisionBox+exportButtons+review)+(hasMaps?'':viewer(r,j))+(needsEngine?'':colab)+material(r,j)+blindReview(r)+
         '<div class="pn-actions">'+button("testing","Ver prueba con parejas")+button("correction","Corregir una escena")+
-        (Lab.state.motor?.enabled && !["running","queued","done"].includes(j?.status)?button("analyze","Comparar mis dos piezas"):"")+
         (window.Settings?.improveReport?button("ai","Redactar interpretación con IA"):"")+'</div>'+feedback;
       if(hasMaps){
         const mapRow=id("report").querySelector(".pn-figures");
@@ -463,7 +471,8 @@ window.Panels = (() => {
       handle("pdf",()=>printDoc(r,j));
       handle("testing",()=>navigate(r,testing));
       handle("correction",()=>navigate(r,correct));
-      handle("analyze",async()=>{j=await Lab.api(roundUrl(r)+"/analysis",{});jobId=j.id; jobs.set(r.id,j);await update(r,results);});
+      handle("analyze",async()=>{try{j=await Lab.api(roundUrl(r)+"/analysis",{});jobId=j.id;jobs.set(r.id,j);await update(r,results);}catch(error){message(id("engine-feedback"),errorMessage(error),true);}});
+      handle("pair",async()=>{try{message(id("engine-feedback"),"Buscando el motor en este Mac…");await Lab.connectMac({analyze:true});}catch(error){message(id("engine-feedback"),errorMessage(error),true);}});
       handle("ai",async()=>{
         if(window.Settings?.ready && !Settings.ready()){Settings.open();return;}
         const filter=c=>({assigned:c.assigned,valid:c.valid,correct:c.correct,medianDecisionMs:c.medianDecisionMs});
@@ -471,7 +480,18 @@ window.Panels = (() => {
         const ev={objective:r.objective,change:r.change,question:r.question,hypothesis:r.hypothesis,metric:r.metric,counts:{A:filter(counts(r,"A")),B:filter(counts(r,"B"))},cortical:{available:j?.status==="done",interval:j?.result?.interval||null,distance:mean}};
         const text=await Settings.improveReport(ev);if(text){suggested.set(r.id,text);paint();message(id("feedback"),"Borrador incorporado al informe. Puede guardarlo con «Descargar informe HTML».");}
       });
-      bindColab(r,async out=>{j=out;jobId=out.id;jobs.set(r.id,j); r=live(r);await loadDemoAudio(r,j);paint();message(id("colab-feedback"),"Mapas incorporados al informe de esta ronda.");});
+      const receive=async out=>{
+        if(!token.isConnected)return;
+        j=out;jobId=out.id;jobs.set(r.id,j);await Lab.refresh();r=live(r);await loadDemoAudio(r,j);
+        if(!token.isConnected)return;
+        paint();Lab.toast("Mapas incorporados al informe de esta ronda.");
+      };
+      bindColab(r,receive);
+      const slot=id("cloud");
+      if(slot){
+        const feedback=(value,failed=false)=>message(slot.parentNode?.querySelector('[data-id="engine-feedback"]'),value,failed);
+        Promise.resolve().then(()=>window.NeuroCloud.mount(slot,r,{receive,feedback})).catch(error=>feedback(errorMessage(error),true));
+      }
       const snaps=id("snapshot");if(snaps)snaps.onsubmit=async e=>{e.preventDefault();const ix=Number(new FormData(snaps).get("snapshot"));const btn=snaps.querySelector("button");btn.disabled=true;try{const next=await Lab.api("/api/analysis/"+enc(jobId)+"?snapshot="+ix);if(!token.isConnected)return;j=next;j.snapshot=ix;jobs.set(r.id,j);paint();}catch(err){message(id("feedback"),errorMessage(err),true);}finally{btn.disabled=false;}};
       const f=id("viewform");
       if(f){
@@ -501,7 +521,7 @@ window.Panels = (() => {
       try{const next=await Lab.api("/api/analysis/"+enc(jobId));if(!token.isConnected)return;j=next;jobs.set(r.id,j);try{await loadDemoAudio(r,j);}catch(err){if(token.isConnected)Lab.toast?.(errorMessage(err));}if(!token.isConnected)return;paint();if(["running","queued"].includes(j.status))timer=setTimeout(poll,2600);}
       catch(e){if(token.isConnected)message(id("feedback"),errorMessage(e),true);}
     }
-    if(!j || j.status==="running" || j.status==="queued") await poll();
+    if(!j || j.status==="running" || j.status==="queued" || jobId.startsWith("mac-")) await poll();
   }
   function correct(r) {
     const closed=r.status==="closed";

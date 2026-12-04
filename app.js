@@ -19,29 +19,93 @@
   let connection = join ? {} : sessionGet();
   let participantBase='';
   if(join && fragment.get('servicio')){try{participantBase=validBase(fragment.get('servicio'));}catch{participantBase='invalid';}}
-  if(!join && fragment.has('autor')){
-    const bridge=fragment.get('puerto');
-    const base=bridge&&/^\d{1,5}$/.test(bridge)&&Number(bridge)<=65535?'http://127.0.0.1:'+bridge:location.origin;
-    connection={url:base,token:fragment.get('autor')};storeConnection(connection);
+  const paired = !join && fragment.has('vinculo');
+  const validPort = value => /^\d{1,5}$/.test(value) && Number(value)>0 && Number(value)<=65535;
+  if (paired || (!join && fragment.has('autor'))) {
     history.replaceState(null,'',location.pathname+location.search);
+    if (paired) {
+      const port=fragment.get('motor'), token=fragment.get('vinculo');
+      if(validPort(port) && token) connection={mode:'mac',url:'http://127.0.0.1:'+port,token};
+    } else {
+      const port=fragment.get('puerto');
+      connection={url:validPort(port)?'http://127.0.0.1:'+port:location.origin,token:fragment.get('autor')};
+    }
+    storeConnection(connection);
   }
+  const localWorkshop=()=>!connection.url || connection.mode==='mac';
+  const desktopMac=()=>/mac/i.test(navigator.userAgentData?.platform || navigator.platform || '') && navigator.maxTouchPoints<2;
   let view='home',currentDraft=null,toastTimer,focusLibrary=false;
-  const Lab=window.Lab={state:{rounds:[],motor:{enabled:false,message:'Servicio TRIBE v2 sin conectar'}},selected:null,escape:esc,icon,go,refresh,renderPrepare,api,toast,
-    openSettings:()=>Settings.open(),renderCase,openBuiltInResults,mediaBase:()=>join?(participantBase||location.origin):(connection.url||location.origin),getConnection:()=>({url:connection.url||'',server:!!connection.url,remote:!!connection.url&&connection.url!==location.origin}),
-    joinURL(code){const u=new URL(location.pathname,location.href);u.searchParams.set('join',code);if(connection.url)u.hash='servicio='+encodeURIComponent(connection.url);return u.href;},
+  const Lab=window.Lab={state:{rounds:[],motor:{enabled:false,message:'Servicio TRIBE v2 sin conectar'}},selected:null,escape:esc,icon,go,refresh,renderPrepare,api,toast,connectMac,
+    canConnectMac:()=>desktopMac() && localWorkshop() && !Lab.state.motor?.connected,
+    openSettings:()=>Settings.open(),renderCase,openBuiltInResults,
+    mediaBase:()=>join?(participantBase||location.origin):(localWorkshop()?location.origin:connection.url),
+    getConnection:()=>({url:connection.url||'',server:!!connection.url,bridge:connection.mode==='mac',remote:!!connection.url&&connection.url!==location.origin}),
+    joinURL(code){const u=new URL(location.pathname,location.href);u.searchParams.set('join',code);if(!localWorkshop())u.hash='servicio='+encodeURIComponent(connection.url);return u.href;},
     async setConnection(url,token){const next={url:validBase(url),token:token||''};if(next.url && !next.token)throw Error('Introduzca la clave de autor del servicio.');
       const s=next.url?await http(next.url,'/api/state',undefined,next.token):await LocalAPI.request('/api/state');
       if(!s||!Array.isArray(s.rounds)||!s.motor)throw Error('El servicio no ha devuelto un taller compatible.');
-      connection=next;storeConnection(next);Lab.state=s;Lab.selected=null;go('home');}
+      const sameWorkshop=localWorkshop()&&!next.url;
+      connection=next;storeConnection(next);Lab.state=s;
+      if(!sameWorkshop || view==='home')go('home');
+      else if($('saveInfo'))$('saveInfo').textContent=prepareEngineMessage();
+      else if(Lab.selected && !$('caseForm')){const r=s.rounds.find(x=>x.id===Lab.selected);if(r){if(view==='prepare')showFrozen(r);else go(view,r);}}
+      await window.Settings?.reloadCapabilities?.();}
   };
+
+  const returnKey='neuro-n.retorno-motor.v1';
+  const returnCache='neuro-n.retorno-motor';
+  function returnURL(id){return new URL('?__retorno_neuro='+encodeURIComponent(id),location.href).href;}
+  async function rememberView(analyze){
+    const form=$('authorForm')||$('caseForm');
+    if(Number(form?.dataset.uploads||0) || form?.dataset.busy)throw Error('Espere a que termine de guardarse la pieza y vuelva a conectar.');
+    const fields=form?Object.fromEntries([...form.querySelectorAll('[id^="f_"]')].map(el=>[el.id,el.value])):{};
+    const context={view,selected:Lab.selected,caseForm:!!$('caseForm'),draft:$('authorForm')?currentDraft:null,fields,analyze};
+    if(view==='home'&&!context.draft&&!context.caseForm)return;
+    try{
+      const cache=await caches.open(returnCache);
+      const id=sessionStorage.getItem(returnKey)||crypto.randomUUID();
+      await cache.put(returnURL(id),new Response(JSON.stringify(context)));
+      sessionStorage.setItem(returnKey,id);
+    }catch{throw Error('No se pudo guardar la vista antes de vincular el Mac. Guarde la prueba y vuelva a conectar.');}
+  }
+  async function takeView(){
+    let id;try{id=sessionStorage.getItem(returnKey);}catch{return null;}
+    if(!id)return null;
+    const cache=await caches.open(returnCache),url=returnURL(id),res=await cache.match(url);
+    const saved=res?await res.json():null;
+    await cache.delete(url);sessionStorage.removeItem(returnKey);return saved;
+  }
+  async function connectMac({analyze=false}={}){
+    const base=connection.mode==='mac'?connection.url:'http://127.0.0.1:8791';
+    try{
+      const r=await fetch(base+'/api/health',{credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)});
+      const info=await r.json();if(!r.ok||info.app!=='neuro-n'||info.pairing!==true)throw Error();
+    }catch{throw Error('Abra el lanzador de Neuro N en este Mac, permita el acceso a la red local si el navegador lo solicita y vuelva a conectar.');}
+    await rememberView(analyze);
+    location.assign(base+'/conectar');
+  }
+  async function restoreView(saved){
+    const r=Lab.state.rounds.find(x=>x.id===saved.selected);
+    if(saved.draft){const d=saved.draft;renderPrepare(d.parentId?{id:d.parentId}:null,!!d.fictional&&!d.parentId,d);}
+    else if(r && saved.caseForm)renderCase(r);
+    else if(r && saved.view==='prepare')showFrozen(r);
+    else if(r && ['testing','results','correct'].includes(saved.view))go(saved.view,r);
+    else home();
+    for(const [id,value] of Object.entries(saved.fields||{})){const el=$(id);if(el)el.value=value;}
+    if(paired && saved.analyze && r && Lab.state.motor?.enabled){
+      try{await api('/api/rounds/'+r.id+'/analysis',{});await refresh();go('results',r.id);}
+      catch(error){toast(error.message);}
+    }
+  }
   async function http(base,path,data,token){
     if (!path.startsWith('/api/')) throw Error('Ruta de servicio no válida.');
     const headers={Accept:'application/json'};if(token)headers['X-Neuro-Admin']=token;if(data!==undefined)headers['Content-Type']='application/json';
     let r;try{r=await fetch(base+path,{method:data===undefined?'GET':'POST',headers,body:data===undefined?undefined:JSON.stringify(data),credentials:'omit',cache:'no-store',redirect:'error'});}catch{throw Error('No se pudo contactar con el servicio. Compruebe la dirección, la conexión y el origen permitido.');}
     let body;try{body=await r.json();}catch{throw Error('El servicio no devolvió una respuesta JSON.');}
-    if(!r.ok)throw Error(typeof body.error==='string'?body.error:body.detail||body.message||'La solicitud no se pudo completar ('+r.status+').');return body;
+    if(!r.ok){const error=Error(typeof body.error==='string'?body.error:body.detail||body.message||'La solicitud no se pudo completar ('+r.status+').');error.status=r.status;throw error;}return body;
   }
   async function api(path,data){if(join){if(!path.startsWith('/api/join/'))throw Error('Esta vista solo permite responder a la prueba.');return participantBase?http(participantBase,path,data):LocalAPI.request(path,data);}
+    if(connection.mode==='mac')return NeuroBridge.request(path,data,(route,payload)=>http(connection.url,route,payload,connection.token));
     return connection.url?http(connection.url,path,data,connection.token):LocalAPI.request(path,data);}
   async function refresh(){if(!join)Lab.state=await api('/api/state');return Lab.state;}
   function toast(msg){$('toast').textContent=String(msg||'');clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').textContent='',5800);}
@@ -53,7 +117,7 @@
     if(active==='home'||join){$('workflow').innerHTML='';return;}
     $('workflow').innerHTML='<div class="nav-work"><div class="wrap nav-inner"><button class="back" id="backHome">'+icon('back')+' Mis pruebas</button><nav class="steps" aria-label="Etapas del taller">'+steps.map(([k,t],i)=>(i?'<span class="chev" aria-hidden="true">›</span>':'')+'<button data-go="'+k+'" '+(active===k?'aria-current="step"':'')+' '+(!r&&k!=='prepare'?'disabled':'')+'>'+t+'</button>').join('')+'</nav></div></div>';
     $('backHome').onclick=()=>go('home');$('workflow').querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>{if(b.dataset.go==='prepare'&&r){showFrozen(r);return;}go(b.dataset.go,r);});}
-  function showFrozen(r){view='prepare';nav('prepare',r);content.innerHTML='<header class="page-top"><p class="eyebrow">Prueba guardada</p><h1>'+esc(r.title)+'</h1><p>'+esc(r.objective)+'</p></header><section class="form-section"><h2>Versiones fijadas</h2><p class="small">La ronda conserva las dos piezas originales. Puede preparar una revisión al cerrarla.</p><div class="piece-grid">'+['A','B'].map(v=>'<section class="piece"><h3><span class="variant">'+v+'</span> Versión '+v+'</h3>'+preview(r[v])+'</section>').join('')+'</div></section><div class="stage-actions"><button class="btn primary" id="frozenNext">Ver la prueba '+icon('arrow')+'</button></div>'; $('frozenNext').onclick=()=>go('testing',r);}
+  function showFrozen(r){view='prepare';Lab.selected=r.id;nav('prepare',r);content.innerHTML='<header class="page-top"><p class="eyebrow">Prueba guardada</p><h1>'+esc(r.title)+'</h1><p>'+esc(r.objective)+'</p></header><section class="form-section"><h2>Versiones fijadas</h2><p class="small">La ronda conserva las dos piezas originales. Puede preparar una revisión al cerrarla.</p><div class="piece-grid">'+['A','B'].map(v=>'<section class="piece"><h3><span class="variant">'+v+'</span> Versión '+v+'</h3>'+preview(r[v])+'</section>').join('')+'</div></section><div class="stage-actions"><button class="btn primary" id="frozenNext">Ver la prueba '+icon('arrow')+'</button></div>'; $('frozenNext').onclick=()=>go('testing',r);}
   function go(next,round){if(join)return;const r=typeof round==='string'?Lab.state.rounds.find(x=>x.id===round):round||Lab.state.rounds.find(x=>x.id===Lab.selected);
     if(next==='prepare'){renderPrepare();return;}if(next==='testing'&&r?.analysisOnly){renderCase(r);return;}view=next;
     if(next==='home'){Lab.selected=null;currentDraft=null;home();}else if(r){Lab.selected=r.id;nav(next,r);Panels[next](r);}else{home();}if(!focusLibrary)scrollTo(0,0);}
@@ -61,7 +125,7 @@
   function track(letter,order){const labels={place:'Lugar',drop:'Requisito',tag:'Referencia',date:'Fecha'};return '<div class="track"><span class="letter">'+letter+'</span>'+order.map(k=>'<span class="tile '+(k==='drop'?'chosen':'')+'">'+icon(k)+labels[k]+'</span>').join('')+'</div>';}
   function home(){nav('home');view='home';
     const rounds=Lab.state.rounds||[];content.innerHTML='<section class="hero"><div><p class="eyebrow">'+icon('lab')+'Laboratorio de contenidos</p><h1>¿Qué versión <span>ayuda a decidir?</span></h1><p class="lede">Compare dos versiones de una pieza y observe qué decide cada pareja después de verla.</p></div><div class="hero-card"><div class="specimen" aria-label="Ejemplo de cómo adelantar un requisito"><div class="spec-head"><span>'+icon('split')+'Posición del requisito</span><small>Ejemplo del taller</small></div>'+track('A',['place','tag','date','drop'])+track('B',['place','drop','tag','date'])+'</div><div class="hero-actions"><button class="btn primary" id="newBtn">'+icon('plus')+'Crear prueba A/B</button><button class="example-link" id="exampleBtn">Abrir ejemplo de la toma de agua</button></div></div></section><section class="library" id="library" tabindex="-1"><div class="section-heading"><h2>Mis pruebas <span>'+rounds.length+'</span></h2>'+'<button class="btn" id="importInvite">'+icon('import')+'Abrir invitación</button>'+'</div>'+(!rounds.length?'<div class="empty library-item"><span class="icon-tile">'+icon('folder')+'</span><div><strong>Aún no hay pruebas guardadas</strong><p>Puede empezar con sus piezas o usar el ejemplo del taller.</p></div></div>':'<div class="library-item">'+rounds.map(r=>'<div class="list-row"><div><strong>'+esc(r.title)+'</strong><p class="small">'+esc(stages[r.status]||r.status)+' · '+(r.entries||[]).length+' parejas asignadas</p></div><button class="btn" data-round="'+esc(r.id)+'">Abrir '+icon('arrow')+'</button></div>').join('')+'</div>')+'</section>';
-    if(!connection.url || Lab.state.motor?.enabled){
+    if(localWorkshop() || Lab.state.motor?.enabled){
       const module=document.createElement('section');module.className='demo-strip';module.innerHTML='<div class="demo-title"><span class="demo-symbol" aria-hidden="true">'+icon('lab')+'</span><div><h2>Los mapas de la toma de agua</h2><p>Dos locuciones, un requisito en distinto momento. Explore la predicción cortical de TRIBE v2.</p></div></div><button id="demoOpen" class="btn">Ver los tres mapas '+icon('arrow')+'</button>';
       $('library').before(module);$('demoOpen').onclick=async e=>{const b=e.currentTarget;b.disabled=true;b.textContent='Abriendo mapas…';try{await openBuiltInResults();}catch(err){b.disabled=false;b.textContent='Ver los tres mapas';toast(err.message);}};
     }
@@ -71,31 +135,32 @@
     if(focusLibrary){focusLibrary=false;requestAnimationFrame(()=>$('library')?.scrollIntoView({block:'start'}));}}
   $('invitationFile').onchange=async e=>{try{const file=e.target.files[0];if(!file)return;if(file.size>36*1024*1024)throw Error('La invitación supera el tamaño admitido.');const {code}=await LocalAPI.acceptInvite(JSON.parse(await file.text()));const u=new URL(location.pathname,location.href);u.searchParams.set('join',code);location.assign(u.href);}catch(err){toast(err.message||'No se pudo abrir la invitación.');}finally{e.target.value='';}};
   async function attachIfExample(r){
-    if(connection.url || r.A?.text!==example.A.text || r.B?.text!==example.B.text || typeof LocalAPI.attachDemo!=='function')return false;
+    if(!localWorkshop() || r.A?.text!==example.A.text || r.B?.text!==example.B.text || typeof LocalAPI.attachDemo!=='function')return false;
     await LocalAPI.attachDemo(r.id);return true;
   }
   async function openBuiltInResults(){
     let r=Lab.state.rounds.find(x=>x.example&&x.A?.text===example.A.text&&x.B?.text===example.B.text);
     if(!r)r=await api('/api/rounds',{...structuredClone(example),example:true});
     if(!r.analysisId){
-      if(!connection.url){if(!await attachIfExample(r))throw Error('El ejemplo está pendiente de sincronización. Vuelva a abrir la página.');}
+      if(localWorkshop()){if(!await attachIfExample(r))throw Error('El ejemplo está pendiente de sincronización. Vuelva a abrir la página.');}
       else await api('/api/rounds/'+r.id+'/analysis',{});
     }
     await refresh();go('results',Lab.state.rounds.find(x=>x.id===r.id));
   }
   function preview(p){if(!p)return '';if(p.type==='text'){const c=p.cards||[];return '<div class="preview"><details><summary>Vista previa · '+(c.length?c.length+' tarjetas':(p.text||'').trim().split(/\n\s*\n/).filter(Boolean).length+' bloques')+'</summary>'+(c.length?'<ol class="cards">'+c.map(x=>'<li><b>'+esc(x.title)+'</b> · '+esc(x.text)+'</li>').join('')+'</ol>':(p.text||'').split(/\n\s*\n/).map(x=>'<p>'+esc(x)+'</p>').join(''))+'</details></div>';}
-    const source=p.dataUrl||p.url||'';const media=source.startsWith('/')&&connection.url?connection.url+source:source;if(!/^(data:(audio|video)\/|blob:|https?:\/\/|\/api\/)/i.test(media))return '';
+    const source=p.dataUrl||p.url||'';const media=source.startsWith('/')?Lab.mediaBase()+source:source;if(!/^(data:(audio|video)\/|blob:|https?:\/\/|\/api\/)/i.test(media))return '';
     return '<div class="preview"><'+p.type+' src="'+esc(media)+'" controls preload="metadata"></'+p.type+'><small>'+esc(p.name||'Pieza cargada')+' · '+Math.round(p.duration||0)+' s</small></div>';}
   const cards={l:{title:'Lugar',text:'Elige dónde se instalará el equipo.'},w:{title:'Requisito',text:'Antes de reservar, comprueba que hay una toma de agua compatible.'},r:{title:'Referencia',text:'Ten a mano la referencia del equipo.'},d:{title:'Fecha',text:'Elige la fecha que prefieres para el montaje.'}};
   function examplePiece(order){const list=order.map(k=>cards[k]);return {type:'text',name:'Montaje',cards:list,text:list.map(c=>c.title+'\n'+c.text).join('\n\n')};}
   const example={title:'La toma de agua',objective:'Decidir si se puede confirmar la visita de montaje.',hypothesis:'Adelantar el requisito ayudará a comprobar la toma de agua antes de reservar.',change:'El requisito de la toma pasa de la cuarta tarjeta a la segunda.',metric:'Parejas que comprueban la toma antes de confirmar la visita.',anchor:'Tarjeta «Requisito»',A:examplePiece(['l','r','d','w']),B:examplePiece(['l','w','r','d']),question:'Una clienta quiere reservar el montaje en su lavadero. Ha comprobado que hay enchufe y desagüe. ¿Qué harías antes de confirmar la visita?',options:['Confirmar la fecha con esos datos','Preguntar si hay una toma de agua compatible','Pedir solo la referencia del equipo'],correct:1,criterion:'Distingue el desagüe de la toma de agua y comprueba la compatibilidad.',fictional:true};
   const empty={title:'',objective:'',hypothesis:'',change:'',metric:'Aciertos sobre respuestas válidas',A:{type:'text',text:''},B:{type:'text',text:''},options:['','',''],correct:0};
   function field(key,label,value,opts={}){return '<label class="field '+(opts.full?'full':'')+'"><span>'+esc(label)+'</span>'+(opts.long?'<textarea rows="2"':'<input type="text"')+' id="f_'+key+'" maxlength="6000" '+(opts.optional?'':'required')+' '+(opts.placeholder?'placeholder="'+esc(opts.placeholder)+'"':'')+(opts.long?'>'+esc(value)+'</textarea>':' value="'+esc(value)+'">')+'</label>';}
+  function prepareEngineMessage(){return Lab.state.motor?.enabled ? Lab.state.motor.message : 'Para ver los mapas, añada ambas piezas y pulse «Comparar mis dos piezas». Podrá elegir el motor desde el informe.';}
   function pieceBox(v){return '<section class="piece" id="piece_'+v+'"></section>';}
-  function renderPrepare(parent=null,seed=false){
+  function renderPrepare(parent=null,seed=false,restored=null){
     view='prepare';Lab.selected=null;
-    const d=structuredClone(parent|| (seed?example:empty));if(parent){d.parentId=parent.id;d.title=parent.title+' · revisión';d.revisionReason='';d.expected='';}
-    currentDraft=d;nav('prepare');content.innerHTML='<header class="page-top"><p class="eyebrow">'+(seed?'Ejemplo ficticio del taller':parent?'Revisión de una ronda':'Preparar')+'</p><h1>'+(parent?'Corregir una escena':seed?'La toma de agua':'Crear prueba A/B')+'</h1><p>'+(seed?'Las palabras son idénticas. Solo cambia el momento en que aparece el requisito.':'Defina qué decisión quiere observar y cambie una sola cosa entre las dos piezas.')+'</p></header><form id="authorForm" class="author-form"><section class="form-section"><h2>Pregunta editorial</h2><div class="field-grid">'+field('title','Nombre de la prueba',d.title)+field('objective','¿Qué debe poder decidir el cliente?',d.objective)+field('hypothesis','Hipótesis',d.hypothesis,{long:true})+field('change','Único cambio previsto',d.change,{long:true})+field('metric','Métrica principal',d.metric)+field('anchor','Escena o bloque que cambia',d.anchor,{optional:true})+'</div></section><section class="form-section"><h2>Las dos piezas</h2><p class="small">Texto o TXT UTF-8, MP4, WebM, WAV o MP3. Hasta 24 MiB y 10 minutos por archivo, o 50.000 caracteres por texto.</p><div class="piece-grid">'+pieceBox('A')+pieceBox('B')+'</div><p class="notice" id="comparability" hidden></p></section><section class="form-section"><h2>Caso para las parejas</h2><p class="small">Para comparar los mapas puede dejar este apartado pendiente. Para abrir la ronda, prepare un caso que sirva para las dos versiones.</p><div class="field-grid">'+field('question','Pregunta del caso',d.question,{long:true,full:true})+(d.options||[]).map((x,i)=>field('option'+i,'Opción '+(i+1),x)).join('')+'<label class="field"><span>Respuesta esperada</span><select id="f_correct">'+(d.options||[]).map((_,i)=>'<option value="'+i+'" '+(d.correct===i?'selected':'')+'>Opción '+(i+1)+'</option>').join('')+'</select></label>'+field('criterion','¿Qué debe explicar la justificación?',d.criterion,{full:true,long:true})+'</div></section>'+(parent?'<section class="form-section"><h2>Revisión de la pieza</h2><div class="field-grid">'+field('revisionReason','¿Por qué cambia esta escena?',d.revisionReason,{long:true})+field('expected','¿Qué espera observar ahora?',d.expected,{long:true})+'</div></section>':'')+'<div class="notice" id="saveInfo">'+esc(Lab.state.motor?.message||'Servicio TRIBE v2 sin conectar.')+'</div><div class="stage-actions"><button class="btn" type="submit" value="draft">Guardar prueba</button><button class="btn" type="submit" value="analysis" formnovalidate>Comparar mis dos piezas</button><button class="btn primary" type="submit" value="open">Abrir prueba con parejas '+icon('arrow')+'</button></div><div id="formError" role="alert"></div></form>';
+    const d=structuredClone(restored||parent|| (seed?example:empty));if(parent&&!restored){d.parentId=parent.id;d.title=parent.title+' · revisión';d.revisionReason='';d.expected='';}
+    currentDraft=d;nav('prepare');content.innerHTML='<header class="page-top"><p class="eyebrow">'+(seed?'Ejemplo ficticio del taller':parent?'Revisión de una ronda':'Preparar')+'</p><h1>'+(parent?'Corregir una escena':seed?'La toma de agua':'Crear prueba A/B')+'</h1><p>'+(seed?'Las palabras son idénticas. Solo cambia el momento en que aparece el requisito.':'Defina qué decisión quiere observar y cambie una sola cosa entre las dos piezas.')+'</p></header><form id="authorForm" class="author-form"><section class="form-section"><h2>Pregunta editorial</h2><div class="field-grid">'+field('title','Nombre de la prueba',d.title)+field('objective','¿Qué debe poder decidir el cliente?',d.objective)+field('hypothesis','Hipótesis',d.hypothesis,{long:true})+field('change','Único cambio previsto',d.change,{long:true})+field('metric','Métrica principal',d.metric)+field('anchor','Escena o bloque que cambia',d.anchor,{optional:true})+'</div></section><section class="form-section"><h2>Las dos piezas</h2><p class="small">Texto o TXT UTF-8, MP4, WebM, WAV o MP3. Hasta 24 MiB y 10 minutos por archivo, o 50.000 caracteres por texto.</p><div class="piece-grid">'+pieceBox('A')+pieceBox('B')+'</div><p class="notice" id="comparability" hidden></p></section><section class="form-section"><h2>Caso para las parejas</h2><p class="small">Para comparar los mapas puede dejar este apartado pendiente. Para abrir la ronda, prepare un caso que sirva para las dos versiones.</p><div class="field-grid">'+field('question','Pregunta del caso',d.question,{long:true,full:true})+(d.options||[]).map((x,i)=>field('option'+i,'Opción '+(i+1),x)).join('')+'<label class="field"><span>Respuesta esperada</span><select id="f_correct">'+(d.options||[]).map((_,i)=>'<option value="'+i+'" '+(d.correct===i?'selected':'')+'>Opción '+(i+1)+'</option>').join('')+'</select></label>'+field('criterion','¿Qué debe explicar la justificación?',d.criterion,{full:true,long:true})+'</div></section>'+(parent?'<section class="form-section"><h2>Revisión de la pieza</h2><div class="field-grid">'+field('revisionReason','¿Por qué cambia esta escena?',d.revisionReason,{long:true})+field('expected','¿Qué espera observar ahora?',d.expected,{long:true})+'</div></section>':'')+'<div class="notice" id="saveInfo">'+esc(prepareEngineMessage())+'</div><div class="stage-actions"><button class="btn" type="submit" value="draft">Guardar prueba</button><button class="btn" type="submit" value="analysis" formnovalidate>Comparar mis dos piezas</button><button class="btn primary" type="submit" value="open">Abrir prueba con parejas '+icon('arrow')+'</button></div><div id="formError" role="alert"></div></form>';
     ['A','B'].forEach(v=>paintPiece(v,d));$('authorForm').onsubmit=e=>save(e,d);scrollTo(0,0);}
   function paintPiece(v,d){
     const box=$('piece_'+v),p=d[v],isText=p.type==='text',txtId='text_'+v, max=50000;
@@ -122,7 +187,7 @@
     const dataUrl=await new Promise((ok,no)=>{const reader=new FileReader();reader.onload=()=>ok(reader.result);reader.onerror=()=>no(Error('No se pudo leer el archivo.'));reader.readAsDataURL(blob);});
     return {type,name:file.name,mime,dataUrl,duration};}
   function renderCase(r){
-    nav('testing',r);Lab.selected=r.id;content.innerHTML='<header class="page-top"><p class="eyebrow">Probar con parejas</p><h1>Preparar el caso</h1><p>'+esc(r.title)+'</p></header><form id="caseForm" class="author-form"><section class="form-section"><h2>Una pregunta para las dos versiones</h2><div class="field-grid">'+field('question','Caso nuevo',r.question||'',{full:true,long:true})+[0,1,2].map(i=>field('option'+i,'Opción '+(i+1),'')).join('')+'<label class="field">Respuesta esperada<select id="f_correct"><option value="0">Opción 1</option><option value="1">Opción 2</option><option value="2">Opción 3</option></select></label>'+field('criterion','¿Qué debe demostrar el motivo?',r.criterion||'',{full:true})+'</div></section><div class="stage-actions"><button class="btn primary">Guardar caso y abrir ronda</button></div><p role="alert" id="caseError"></p></form>';
+    view='testing';nav('testing',r);Lab.selected=r.id;content.innerHTML='<header class="page-top"><p class="eyebrow">Probar con parejas</p><h1>Preparar el caso</h1><p>'+esc(r.title)+'</p></header><form id="caseForm" class="author-form"><section class="form-section"><h2>Una pregunta para las dos versiones</h2><div class="field-grid">'+field('question','Caso nuevo',r.question||'',{full:true,long:true})+[0,1,2].map(i=>field('option'+i,'Opción '+(i+1),'')).join('')+'<label class="field">Respuesta esperada<select id="f_correct"><option value="0">Opción 1</option><option value="1">Opción 2</option><option value="2">Opción 3</option></select></label>'+field('criterion','¿Qué debe demostrar el motivo?',r.criterion||'',{full:true})+'</div></section><div class="stage-actions"><button class="btn primary">Guardar caso y abrir ronda</button></div><p role="alert" id="caseError"></p></form>';
     $('caseForm').onsubmit=async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;const u='/api/rounds/'+r.id;
       try{await api(u+'/case',{question:$('f_question').value.trim(),options:[0,1,2].map(i=>$('f_option'+i).value.trim()),correct:Number($('f_correct').value),criterion:$('f_criterion').value.trim()});await api(u+'/open',{});await refresh();go('testing',r.id);}catch(err){$('caseError').textContent=err.message;}finally{button.disabled=false;}};scrollTo(0,0);
   }
@@ -140,12 +205,18 @@
     f.dataset.busy='1';const buttons=[...f.querySelectorAll('[type=submit]')];buttons.forEach(b=>b.disabled=true);
     let r;try{r=await api('/api/rounds',d);Lab.selected=r.id;
       if(act==='open')r=await api('/api/rounds/'+r.id+'/open',{});
-      let cached=false;if(act==='analysis'&&!connection.url)cached=await attachIfExample(r);
+      let cached=false;if(act==='analysis'&&localWorkshop())cached=await attachIfExample(r);
       if(act==='analysis'&&!cached&&Lab.state.motor?.enabled){await api('/api/rounds/'+r.id+'/analysis',{});}
       await refresh();go(act==='analysis'?'results':'testing',Lab.state.rounds.find(x=>x.id===r.id)||r);
-      if(act==='analysis'&&!cached&&!Lab.state.motor?.enabled)toast('Prueba guardada. Conecte el motor o importe su cálculo para ver los mapas.');
-    }catch(err){if(r){await refresh();go('testing',Lab.state.rounds.find(x=>x.id===r.id)||r);toast('La prueba se ha guardado. '+err.message);}else warn(err.message);}
+      if(act==='analysis'&&!cached&&!Lab.state.motor?.enabled)toast('Prueba guardada. Elija dónde calcular los mapas de sus piezas.');
+    }catch(err){if(r){await refresh();go(act==='analysis'?'results':'testing',Lab.state.rounds.find(x=>x.id===r.id)||r);toast('La prueba se ha guardado. '+err.message);}else warn(err.message);}
     finally{delete f.dataset.busy;buttons.forEach(b=>b.disabled=false);}}
-  async function boot(){actions();if(join){await Panels.participant(join);return;}try{await refresh();home();if(location.hash==='#demo')await openBuiltInResults();}catch(err){content.innerHTML='<section class="page-error"><h1>No se pudo abrir el taller</h1><p class="notice error">'+esc(err.message)+'</p><button id="recover">Usar este navegador</button></section>';$('recover').onclick=async()=>{try{await Lab.setConnection('','');}catch(e){toast(e.message);}};}}
+  async function boot(){actions();if(join){await Panels.participant(join);return;}try{
+      await refresh();
+      const saved=localWorkshop()?await takeView():null;
+      if(paired)toast(Lab.state.motor.connected?(Lab.state.motor.enabled?'Motor de este Mac conectado.':Lab.state.motor.message):'El motor no ha aceptado el vínculo. Puede volver a conectarlo desde Ajustes.');
+      if(saved)await restoreView(saved);else if(location.hash==='#demo')await openBuiltInResults();else home();
+      await window.Settings?.reloadCapabilities?.();
+    }catch(err){content.innerHTML='<section class="page-error"><h1>No se pudo abrir el taller</h1><p class="notice error">'+esc(err.message)+'</p><button id="recover">Usar este navegador</button></section>';$('recover').onclick=async()=>{try{await Lab.setConnection('','');}catch(e){toast(e.message);}};}}
   boot().catch(err=>{content.textContent=err.message||'No se pudo abrir la aplicación.';});
 })();

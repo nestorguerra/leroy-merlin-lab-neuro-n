@@ -300,9 +300,16 @@
     }
     if (parts[1] === 'join' && post && parts.length <= 4) return participantRequest(parts[2], parts[3], payload);
     if (parts[1] === 'analysis' && parts.length === 3 && !post) {
+      if (parts[2].startsWith('cloud-session-')) fail('No se encuentra el análisis de la ronda.',404);
       const params = new URLSearchParams(path.split('?')[1] || '');
       const job = await transaction(['analyses'], 'readonly', tables => read(tables.analyses.get(parts[2])));
       if (!job) fail('No se encuentra el análisis de la ronda.', 404);
+      if (job.mac) {
+        if ([...params.keys()].some(k => k !== 'snapshot')) fail('Conecte el motor del Mac para calcular otra vista. Las vistas guardadas siguen disponibles.',503);
+        const snapshot = params.get('snapshot');
+        if (snapshot !== null && !/^\d+$/.test(snapshot)) fail('La vista guardada no existe.',404);
+        return macView(job, {offline:true, snapshot:snapshot === null ? undefined : Number(snapshot)});
+      }
       if (job.sourceRunId) {
         const reference = job.results[0];
         if (!params.size) return demoView(job, reference);
@@ -506,18 +513,102 @@
   }
 
   function portableView(job, index = 0) {
-    return {id:job.id,roundId:job.roundId,status:'done',message:'Mapas importados de Colab. Ambas piezas coinciden por SHA-256.',pieces:{A:'completada',B:'completada'},
+    const origin=job.cloud ? 'Mapas del motor web.' : 'Mapas importados de Colab.';
+    return {id:job.id,roundId:job.roundId,status:'done',message:origin+' Ambas piezas coinciden por SHA-256.',pieces:{A:'completada',B:'completada'},
       portable:true,snapshot:index,result:job.results[index],portableViews:job.results.map((r,i) => ({index:i,view:r.view,interval:r.interval,aligned:r.aligned,angle:r.angle}))};
   }
 
-  async function importAnalysis(roundId, bundle) {
+  // The local round keeps its pieces, assignments and answers. The private worker
+  // receives just the two stimuli and the timing landmarks when the author starts it.
+  async function beginMacJob(input) {
+    const roundId=input.roundId;
+    return transaction(['rounds','analyses'], 'readwrite', async tables => {
+      const round=await roundById(tables, roundId);
+      const key='mac-'+roundId;
+      let job=await read(tables.analyses.get(key));
+      if (!job) {
+        job={id:key,roundId,mac:true,status:'pending',message:'Pendiente de confirmación del motor.',results:[],
+          expected:{roundId,sha256:input.sha256,pieces:{A:{type:input.pieces.A.type},B:{type:input.pieces.B.type}}}};
+        await read(tables.analyses.add(job));
+      }
+      round.analysisId=key;
+      await read(tables.rounds.put(round));
+      return key;
+    });
+  }
+
+  function macView(job, {offline=false, snapshot, result, note}={}) {
+    const saved=job.results;
+    const index=snapshot ?? (offline ? Math.max(0,saved.length-1) : 0);
+    if(snapshot !== undefined && !saved[index]) fail('La vista guardada no existe.',404);
+    const selected=result || saved[index];
+    const paused=offline && !selected && job.status !== 'error';
+    return {id:job.id,roundId:job.roundId,sourceRunId:job.remoteId||null,
+      status:selected?'done':paused?'offline':job.status,
+      pieces:job.pieces||{},message:note || (paused?'Conecte el motor del Mac para recuperar el cálculo pendiente.':
+        offline && selected?'Vista del motor guardada en este navegador.':job.message),
+      ...(selected ? {result:selected,portable:offline,snapshot:index,portableViews:saved.map((v,i)=>({index:i,view:v.view,interval:v.interval,aligned:v.aligned,angle:v.angle}))} : {})};
+  }
+
+  async function macReference(key) {
+    return transaction(['analyses'], 'readonly', async tables => {
+      const job=await read(tables.analyses.get(key));
+      if (!job?.mac) fail('No se encuentra la asociación con el motor de este Mac.',404);
+      return {roundId:job.roundId,remoteId:job.remoteId,status:job.status,hasView:job.results.length>0};
+    });
+  }
+
+  async function saveMacJob(key, incoming, isAlternate=false) {
+    return transaction(['analyses'], 'readwrite', async tables => {
+      const job=await read(tables.analyses.get(key));
+      if (!job?.mac || !incoming || incoming.roundId !== job.roundId || !/^[a-f0-9]{32}$/.test(incoming.id) ||
+          !['queued','running','done','error'].includes(incoming.status)) fail('La respuesta del motor no corresponde a esta ronda.',502);
+      if (job.remoteId && job.remoteId !== incoming.id && job.status !== 'error') fail('La ejecución recibida difiere de la asociada a esta ronda.',409);
+      if (job.results.length && incoming.status !== 'done') return macView(job);
+      const result=incoming.result ? verifiedResult(incoming,incoming.id,job.expected) : undefined;
+      if (result) job.results[isAlternate && job.results.length ? 1 : 0]=result;
+      job.remoteId=incoming.id;
+      job.status=incoming.status;
+      job.message=cleanText(incoming.message,1500);
+      const parts=incoming.pieces || {};
+      job.pieces={A:cleanText(parts.A,80), B:cleanText(parts.B,80)};
+      await read(tables.analyses.put(job));
+      return macView(job,{result});
+    });
+  }
+
+  // This private record shares the transaction with the final report. Author
+  // state and portable invitations never enumerate this store.
+  async function cloudSession(roundId, endpoint) {
+    const key='cloud-session-'+roundId;
+    return transaction(['rounds','analyses'], endpoint ? 'readwrite' : 'readonly', async tables => {
+      await roundById(tables,roundId);
+      let session=await read(tables.analyses.get(key));
+      if (session && endpoint && endpoint !== session.endpoint) fail('Esta ronda ya se envió a otro motor web.',409);
+      if (!session && endpoint) {
+        session={id:key,endpoint,capability:id()+id()};
+        await read(tables.analyses.add(session));
+      }
+      return session;
+    });
+  }
+
+  async function importAnalysis(roundId, bundle, cloudEndpoint) {
     if (bundle?.format !== 'neuro-n.resultado-tribe' || bundle.version !== 1 || !/^[a-f0-9]{32}$/.test(bundle.job?.id) ||
-        bundle.views !== undefined && (!Array.isArray(bundle.views) || bundle.views.length > 24)) fail('Seleccione el archivo de resultados generado por el cuaderno de Neuro N.');
+        bundle.views !== undefined && (!Array.isArray(bundle.views) || bundle.views.length > 24)) fail('Se necesita un archivo de resultados TRIBE válido de Neuro N.');
     const input = await analysisInputs(roundId);
     const jobs = [bundle.job, ...(bundle.views || [])], sourceId = bundle.job.id;
     const verified = {id:sourceId,roundId,results:jobs.map(job => verifiedResult(job,sourceId,input))};
     return transaction(['rounds','analyses'], 'readwrite', async tables => {
       const round = await roundById(tables, roundId);
+      if (cloudEndpoint) {
+        const key='cloud-session-'+roundId;
+        const session=await read(tables.analyses.get(key));
+        if (session?.endpoint !== cloudEndpoint) fail('El resultado procede de otro servicio.',409);
+        if (session.resultId && session.resultId !== sourceId) fail('El motor devolvió otra ejecución para una ronda ya calculada.',409);
+        verified.cloud=true;
+        await read(tables.analyses.put({id:key,endpoint:cloudEndpoint,resultId:sourceId}));
+      }
       round.analysisId = verified.id;
       await read(tables.analyses.put(verified));
       await read(tables.rounds.put(round));
@@ -544,7 +635,7 @@
       const round=await roundById(tables,roundId);
       if (round.analysisId && round.analysisId !== attached.id) {
         const prior=await read(tables.analyses.get(round.analysisId));
-        if (prior) return portableView(prior);
+        if (prior) return prior.mac ? macView(prior,{offline:true}) : portableView(prior);
       }
       round.analysisId=attached.id;
       await read(tables.analyses.put(attached));
@@ -558,5 +649,5 @@
     error.status=422;error.code='DEMO_PIECES_MISMATCH';return error;
   }
 
-  window.LocalAPI = {request, exportInvite, acceptInvite, exportResponse, importResponse, exportAnalysisInput, importAnalysis, attachDemo};
+  window.LocalAPI = {request, exportInvite, acceptInvite, exportResponse, importResponse, exportAnalysisInput, importAnalysis, attachDemo, beginMacJob, macReference, saveMacJob, cloudSession};
 })();

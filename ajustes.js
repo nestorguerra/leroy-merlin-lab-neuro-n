@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const providers = {
+    local: {name:'Modelo local · LM Studio',models:['qwen/qwen3.8-27b']},
     openai: {name:'OpenAI', host:'api.openai.com', models:['gpt-6.2-astra']},
     anthropic: {name:'Anthropic', host:'api.anthropic.com', models:['claude-fable-5-2']},
     gemini: {name:'Google Gemini', host:'generativelanguage.googleapis.com', models:['gemini-4-carbon', 'gemini-4-neon']}
@@ -16,8 +17,15 @@
   const source = () => connection().server ? connection().url || location.origin : '';
   const modelFor = (provider) => models.get(provider) || providers[provider].models[0];
   const usingServer = () => connection().server && capabilitiesSource === source();
-  const ready = () => Boolean(keys.get(selected) || (usingServer() && capabilities.providers?.[selected]));
+  const activeProvider = () => usingServer() && capabilities.providers?.local && !keys.get(selected) && !capabilities.providers?.[selected] ? 'local' : selected;
+  const ready = () => Boolean(keys.get(activeProvider()) || (usingServer() && capabilities.providers?.[activeProvider()]));
   const hasDecisions = () => Boolean(usingServer() && capabilities.decisions && decisionsOptIn);
+  function selectAvailableProvider(){
+    const local=usingServer() && capabilities.providers?.local;
+    if(local && !keys.get(selected) && !capabilities.providers?.[selected]) selected='local';
+    if(!local && selected==='local') selected='openai';
+    if(local && capabilities.localModel) models.set('local',capabilities.localModel);
+  }
   async function reloadCapabilities(){
     const target = source();
     if (target !== capabilitiesSource) decisionsOptIn = false;
@@ -27,6 +35,7 @@
       try { const next = await Lab.api('/api/ai/status'); if (source() === target) capabilities = next; }
       catch { /* El taller y las claves de uso directo siguen disponibles. */ }
     }
+    selectAvailableProvider();
   }
   function evidenceOnly(data) {
     const safe = {};
@@ -154,8 +163,13 @@
   }
   async function improveReport(data) {
     if (!ready()) throw new Error('Abra Conexiones para seleccionar proveedor, modelo y clave API.');
-    const provider = selected, key = keys.get(provider), model = modelFor(provider);
+    const provider = activeProvider(), key = keys.get(provider), model = modelFor(provider);
     const evidence = evidenceOnly(data);
+    if(provider==='local') {
+      if (!(await consent('Redactar en el motor privado', 'LM Studio utilizará '+model+' en el equipo que ejecuta el motor. La primera redacción puede tardar mientras se carga el modelo.',evidence,'Redactar en el motor privado'))) throw new Error('Redacción cancelada.');
+      const answer=await Lab.api('/api/ai/report',{provider,model,evidence});
+      return 'Modelo local · '+answer.model+'\n\n'+answer.text;
+    }
     const via = key ? providers[provider].host : (connection().url || location.origin)+' → '+providers[provider].host;
     if (!(await consent('Redactar el borrador',model+' recibirá este resumen a través de '+via+'. Se aplicará la tarifa de su cuenta.',evidence,'Enviar y redactar'))) throw new Error('Redacción cancelada.');
     if (key) return directReport(provider,model,key,evidence);
@@ -172,19 +186,27 @@
 
   function openSettings() {
     if (settingsDialog?.open) return;
-    const dlg = modal('Conexiones',
-      '<p class="ns-description">El taller funciona en este dispositivo. Conecte servicios para analizar piezas o redactar el informe.</p>'+
-      '<section class="ns-section"><h3>Redacción del informe</h3><div class="ns-grid"><label>Proveedor<select data-provider></select></label><label>Modelo<input data-model list="ns-models" spellcheck="false" maxlength="128" required><datalist id="ns-models"></datalist></label></div>'+
+    const dlg = modal('Ajustes',
+      '<section class="ns-section ns-motor"><h3>Analizar mis piezas con TRIBE v2</h3>'+
+      '<p class="ns-engine-state" data-engine></p><p class="ns-hint" data-engine-help></p><div class="ns-actions">'+
+      '<button class="ns-primary" data-mac hidden>Conectar el motor de este Mac</button><button class="ns-primary" data-pieces>Preparar la prueba</button></div>'+
+      '<p class="ns-status" data-mac-status role="status"></p>'+
+      '<details class="ns-other"><summary>Configurar otro servidor</summary><p class="ns-hint">Introduzca los datos que le facilite quien administra ese servicio.</p>'+
+      '<label>URL del servicio privado<input type="url" data-url placeholder="https://…" autocomplete="off"></label>'+
+      '<label>Clave de autor del servicio<input type="password" data-token autocomplete="off"></label>'+
+      '<p class="ns-hint">Las pruebas de cada servidor y las de este navegador se guardan por separado.</p>'+
+      '<div class="ns-actions"><button class="ns-primary" data-connect>Conectar servidor</button></div></details>'+
+      '<button class="ns-text-button" data-local hidden>Volver a las pruebas de este navegador</button><p class="ns-status" data-server-status role="status"></p></section>'+
+      '<section class="ns-section"><h3>Redacción del informe con IA</h3><p class="ns-hint">Opcional. El informe con los resultados y los mapas se genera en la aplicación. Puede añadir un borrador editorial con uno de estos proveedores.</p><div class="ns-grid"><label>Proveedor<select data-provider></select></label><label>Modelo<input data-model list="ns-models" spellcheck="false" maxlength="128" required><datalist id="ns-models"></datalist></label></div>'+
       '<p class="ns-hint" data-effort hidden>Gemini 4 Neon usará razonamiento extra alto.</p><label data-key-label><span>Clave API</span><input data-key type="password" maxlength="2048" placeholder="Introducir clave API" autocomplete="off" spellcheck="false"></label>'+
       '<p class="ns-hint" data-key-note></p><div class="ns-actions"><button class="ns-secondary" data-catalog>Consultar modelos</button><button class="ns-secondary" data-clear>Olvidar clave</button><button class="ns-primary" data-apply>Aplicar</button></div><p class="ns-status" data-ia-status role="status"></p></section>'+
-      '<section class="ns-section"><h3>Servidor privado y TRIBE v2</h3><p class="ns-hint" data-engine></p><label>URL del servicio privado<input type="url" data-url placeholder="https://laboratorio.ejemplo.es" autocomplete="off"></label>'+
-      '<label>Clave de autor del servicio<input type="password" data-token autocomplete="off" placeholder="Clave del servidor privado"></label><div class="ns-actions"><button class="ns-secondary" data-local>Usar este dispositivo</button><button class="ns-primary" data-connect>Conectar servidor</button></div><p class="ns-status" data-server-status role="status"></p></section>'+
-      '<section class="ns-section"><h3>OpenAI Decisions</h3><label class="ns-check"><input type="checkbox" data-decision>Proponer etiquetas para los motivos anónimos</label><p class="ns-hint" data-decision-note></p></section>');
+      '<section class="ns-section"><h3>Etiquetado con OpenAI Decisions</h3><p class="ns-hint" data-decision-note></p><label class="ns-check" data-decision-row hidden><input type="checkbox" data-decision>Proponer etiquetas para los motivos anónimos</label></section>');
     settingsDialog = dlg;
     const find = sel=>dlg.querySelector(sel);
     const providerField=find('[data-provider]'), modelField=find('[data-model]'), keyField=find('[data-key]');
     for (const [value,meta] of Object.entries(providers)) providerField.add(new Option(meta.name,value));
     providerField.value = selected;
+    let providerTouched=false;
     const aiStatus = (msg)=>{find('[data-ia-status]').textContent=msg;};
     const fillModels = ()=>{
       const p=providerField.value, list=find('datalist');
@@ -193,7 +215,11 @@
       find('[data-effort]').hidden = !(p==='gemini' && modelField.value==='gemini-4-neon');
     };
     const note = ()=>{
-      const p=providerField.value;
+      const p=providerField.value, isLocal=p==='local';
+      find('[data-key-label]').hidden=isLocal;
+      find('[data-clear]').hidden=isLocal;
+      modelField.readOnly=isLocal;
+      if(isLocal){find('[data-key-note]').textContent='El motor privado redacta con el modelo instalado en ese equipo. El resumen permanece allí.';return;}
       const configured = keys.has(p);
       find('[data-key-label] span').textContent = 'Clave API de '+providers[p].name;
       keyField.placeholder = configured ? 'Clave activa en esta pestaña' : 'Introducir clave API';
@@ -201,16 +227,62 @@
       find('[data-clear]').disabled=!configured;
     };
     const changeProvider = ()=>{modelField.value=modelFor(providerField.value);keyField.value='';fillModels();note();aiStatus('');};
-    const showService = ()=>{
-      const s=connection();
-      if (document.activeElement!==find('[data-url]')) find('[data-url]').value=s.url||'';
-      const engine=Lab.state?.motor;
-      find('[data-engine]').textContent = (s.server?'Servidor conectado. ':'Taller en este navegador. ')+(engine?.message || 'TRIBE v2 pendiente de autorización.');
-      find('[data-decision]').disabled=!(usingServer() && capabilities.decisions);
+    function syncProviders(){
+      const option=providerField.querySelector('option[value="local"]');
+      const localAvailable=!!(usingServer() && capabilities.providers?.local);
+      option.hidden=!localAvailable;option.disabled=!localAvailable;
+      if((providerField.value==='local' && !localAvailable) || (!providerTouched && localAvailable && selected==='local')) {
+        providerField.value=selected;
+        changeProvider();
+      }
+    }
+    const desktopMac = /mac/i.test(navigator.userAgentData?.platform || navigator.platform || '') && navigator.maxTouchPoints < 2;
+    function piecesLabel() {
+      if (document.getElementById('authorForm') || document.getElementById('caseForm')) return 'Volver a mi prueba';
+      if (Lab.selected) return 'Abrir el análisis de esta prueba';
+      return 'Preparar mis piezas';
+    }
+    let cloudStatus,cloudRequested=false;
+    function showService() {
+      const s=connection(), engine=Lab.state?.motor, enabled=Boolean(s.server && engine?.enabled);
+      if (document.activeElement!==find('[data-url]')) find('[data-url]').value=s.bridge?'':s.url||'';
+      const canConnectMac=typeof Lab.canConnectMac==='function' ? Lab.canConnectMac() : desktopMac && typeof Lab.connectMac==='function' && !s.server;
+      find('[data-mac]').hidden=!canConnectMac;
+      find('[data-engine]').textContent = enabled ? (s.bridge?'Motor de este Mac conectado':'Motor conectado') : s.bridge&&!engine?.connected ? 'Motor de este Mac desconectado' : s.server ? 'Servidor conectado · Motor pendiente' : 'Modo navegador';
+      const cloudReady=!enabled && (!s.server || s.bridge) && cloudStatus?.enabled;
+      if(cloudReady)find('[data-engine]').textContent='Motor web TRIBE v2 disponible';
+      find('[data-engine]').classList.toggle('ns-engine-ready',enabled||Boolean(cloudReady));
+      find('[data-engine-help]').textContent = s.server ? (engine?.message || 'Puede seguir recogiendo respuestas de las parejas.') : 'La demo y las pruebas con parejas funcionan aquí. Prepare sus dos piezas y abra el informe para calcular sus mapas con TRIBE v2. También puede usar su sesión de Google Colab.';
+      if(cloudReady)find('[data-engine-help]').textContent='Abra el análisis de su prueba y pulse «Calcular en la nube». Podrá revisar el destino antes de enviar las piezas.';
+      if(!enabled && (!s.server || s.bridge) && !cloudRequested && window.NeuroCloud){
+        cloudRequested=true;
+        NeuroCloud.status().then(value=>{cloudStatus=value;if(dlg.open)showService();}).catch(()=>{});
+      }
+      const pieces=find('[data-pieces]');
+      pieces.className='ns-primary';
+      pieces.textContent=piecesLabel();
+      pieces.hidden=false;
+      const decisionsAvailable=Boolean(usingServer() && capabilities.decisions);
+      find('[data-decision-row]').hidden=!decisionsAvailable;
+      find('[data-decision]').disabled=!decisionsAvailable;
       find('[data-decision]').checked=hasDecisions();
-      find('[data-decision-note]').textContent= usingServer() && capabilities.decisions ? 'Conector disponible. Cada envío muestra el motivo que va a clasificar. La etiqueta requiere revisión.' : 'Disponible al conectar un servidor con el conector autorizado de OpenAI Decisions. Puede etiquetar a mano.';
-      find('[data-local]').disabled=!s.server || !s.remote;
+      find('[data-decision-note]').textContent=decisionsAvailable ? 'Conector disponible. Puede pedir una etiqueta, revisarla y guardarla en la prueba.' : s.server ? 'Puede etiquetar los motivos a mano. El servidor necesita el conector de OpenAI Decisions para proponer etiquetas.' : 'Las etiquetas se pueden revisar a mano. Al conectar un motor con OpenAI Decisions aparecerá la opción de pedir propuestas.';
+      find('[data-local]').hidden=!s.server;find('[data-local]').textContent=s.bridge?'Desconectar el motor de este Mac':'Volver a las pruebas de este navegador';
       note();
+    }
+    find('[data-pieces]').onclick=()=>{
+      dlg.close();
+      const form=document.getElementById('authorForm') || document.getElementById('caseForm');
+      if(form){(form.querySelector('input:not([type=hidden]), textarea') || form).focus({preventScroll:true});return;}
+      if(!Lab.selected){Lab.renderPrepare();return;}
+      Lab.go('results',Lab.selected);
+    };
+    find('[data-mac]').onclick=async e=>{
+      const b=e.currentTarget, status=find('[data-mac-status]');
+      b.disabled=true;status.textContent='Buscando el motor en este Mac…';
+      try { await Lab.connectMac(); }
+      catch(err){status.textContent=err.message || 'Abra el lanzador de Neuro N en su Mac y vuelva a conectar.';}
+      finally {b.disabled=false;}
     };
     async function connect(local){
       const tokenInput=find('[data-token]'), status=find('[data-server-status]');
@@ -229,21 +301,23 @@
         await Lab.setConnection(local?'':url,local?'':token);
         tokenInput.value='';
         await reloadCapabilities();
-        status.textContent=local?'Taller local activo.':'Conexión de autor comprobada.';
+        syncProviders();
+        status.textContent=local?'Abiertas las pruebas de este navegador.':'Conexión de autor comprobada.';
+        if(!local) find('.ns-other').open=false;
       } catch (err) { status.textContent=err.message || 'El servidor no ha aceptado la conexión.';}
-      finally {find('[data-connect]').disabled=false;showService();}
+      finally {buttons.forEach(b=>b.disabled=false);showService();}
     }
-    providerField.onchange=changeProvider;
+    providerField.onchange=()=>{providerTouched=true;changeProvider();};
     modelField.oninput=fillModels;
     find('[data-decision]').onchange=e=>{decisionsOptIn=e.target.checked;};
     find('[data-apply]').onclick=()=>{
       const p=providerField.value, id=modelField.value.trim();
-      if (!/^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,127}$/.test(id)) {aiStatus('Introduzca un identificador de modelo válido.');return;}
+      if (p!=='local' && !/^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,127}$/.test(id)) {aiStatus('Introduzca un identificador de modelo válido.');return;}
       const key=keyField.value.trim();
       if (key && /\s/.test(key)) {aiStatus('La clave contiene espacios. Compruebe el valor.');return;}
       if (key) keys.set(p,key);
       selected=p;models.set(p,id);keyField.value='';note();
-      aiStatus(ready()?'Modelo aplicado para esta pestaña.':'Modelo seleccionado. Añada una clave para activar la redacción.');
+      aiStatus(activeProvider()!==selected?'Falta la clave de este proveedor. El modelo local seguirá disponible para redactar.':ready()?'Modelo aplicado para esta pestaña.':'Modelo seleccionado. Añada una clave para activar la redacción.');
     };
     find('[data-clear]').onclick=()=>{keys.delete(providerField.value);keyField.value='';note();aiStatus('Clave descartada de la memoria de esta página.');};
     find('[data-catalog]').onclick=async e=>{
@@ -259,8 +333,8 @@
     };
     find('[data-connect]').onclick=()=>connect(false);
     find('[data-local]').onclick=()=>connect(true);
-    changeProvider();showService();
-    reloadCapabilities().then(()=>{if(dlg.open)showService();});
+    changeProvider();syncProviders();showService();
+    reloadCapabilities().then(()=>{if(dlg.open){syncProviders();showService();}});
   }
 
   window.Settings = Object.freeze({open:openSettings,ready,hasDecisions,label,improveReport,reloadCapabilities,labels:Object.freeze(labels)});

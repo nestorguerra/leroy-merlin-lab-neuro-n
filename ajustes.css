@@ -30,3 +30,13 @@
 .nn-settings pre {font:13px/1.45 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30dvh;overflow:auto;margin:.8em 0 0;}
 .nn-settings :focus-visible {outline:3px solid #277a17;outline-offset:3px;}
 @media (max-width:480px) {.nn-settings .ns-grid {grid-template-columns:1fr;gap:0;}.nn-settings .ns-actions {gap:6px;}}
+
+.nn-settings .ns-motor{border-top:0;padding-top:20px;}
+.nn-settings .ns-engine-state{display:flex;align-items:center;gap:7px;margin:6px 0;color:#3c4a39;font-size:14px;font-weight:700;}
+.nn-settings .ns-engine-state::before{content:"";width:8px;height:8px;border-radius:50%;background:#93988f;}
+.nn-settings .ns-engine-ready::before{background:#277a17;}
+.nn-settings .ns-other{padding-top:12px;margin:7px 0 0;}
+.nn-settings .ns-other summary,.nn-settings .ns-text-button{color:#40553c;font-size:14px;cursor:pointer;}
+.nn-settings .ns-other summary{font-weight:600;}
+.nn-settings .ns-text-button{background:none;border:0;text-decoration:underline;text-underline-offset:3px;padding:8px 0;}
+.nn-settings [hidden]{display:none!important;}

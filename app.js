@@ -221,7 +221,13 @@
       await refresh();
       const saved=localWorkshop()?await takeView():null;
       if(paired)toast(Lab.state.motor.connected?(Lab.state.motor.enabled?'Motor de este Mac conectado.':Lab.state.motor.message):'El motor no ha aceptado el vínculo. Puede volver a conectarlo desde Ajustes.');
-      if(saved)await restoreView(saved);else if(location.hash==='#demo')await openBuiltInResults();else home();
+      if(saved)await restoreView(saved);else if(location.hash==='#demo')await openBuiltInResults();
+      else if(new URLSearchParams(location.search).get('vista')==='comparar'){
+        const url=new URL(location.href);
+        url.searchParams.delete('vista');
+        history.replaceState(null,'',url);
+        renderPrepare();
+      }else home();
       await window.Settings?.reloadCapabilities?.();
     }catch(err){content.innerHTML='<section class="page-error"><h1>No se pudo abrir el taller</h1><p class="notice error">'+esc(err.message)+'</p><button id="recover">Usar este navegador</button></section>';$('recover').onclick=async()=>{try{await Lab.setConnection('','');}catch(e){toast(e.message);}};}}
   boot().catch(err=>{content.textContent=err.message||'No se pudo abrir la aplicación.';});

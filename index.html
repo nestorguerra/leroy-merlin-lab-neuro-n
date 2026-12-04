@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#277a17">
+  <meta name="referrer" content="no-referrer">
+  <meta name="robots" content="noindex,nofollow">
+  <meta name="description" content="Laboratorio A/B para comparar piezas de contenido y probar decisiones con parejas.">
+  <title>Leroy Merlin Lab Neuro N</title>
+  <link rel="icon" href="./assets/leroy-merlin.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./styles.css">
+  <link rel="stylesheet" href="./paneles.css">
+  <link rel="stylesheet" href="./ajustes.css">
+  <script defer src="./local-api.js"></script>
+  <script defer src="./paneles.js"></script>
+  <script defer src="./ajustes.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip" href="#content">Saltar al contenido</a>
+  <header class="mast"><div class="wrap mast-inner">
+    <a class="brand" id="homeLink" href="./" aria-label="Leroy Merlin Lab Neuro N, inicio">
+      <img src="./assets/leroy-merlin.svg" alt="Leroy Merlin" width="82" height="51">
+      <span><strong>LAB</strong><small>Neuro N</small></span>
+    </a>
+    <div id="actions" class="head-actions"></div>
+  </div></header>
+  <div id="workflow"></div>
+  <main id="content" class="wrap" tabindex="-1"><p class="loading">Abriendo el laboratorio…</p></main>
+  <footer class="footer"><div class="wrap"><span>Leroy Merlin <b>·</b> Lab Neuro N</span><span>Laboratorio de contenidos</span></div></footer>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <input hidden id="invitationFile" type="file" accept=".json,application/json">
+  <noscript>Active JavaScript para abrir el laboratorio.</noscript>
+</body>
+</html>

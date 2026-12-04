@@ -1,0 +1,32 @@
+.nn-settings {
+  box-sizing:border-box; width:min(600px,calc(100vw - 28px)); max-height:88dvh; margin:auto;
+  padding:clamp(20px,4vw,36px); border:1px solid #e5e5e8; border-radius:24px;
+  background:#fff; color:#1d1d1f; font:inherit; box-shadow:0 16px 70px #11200c20;
+}
+.nn-settings::backdrop {background:#17271766;}
+.nn-settings .ns-head {display:flex; align-items:center; justify-content:space-between; gap:20px; position:static; height:auto; padding:0; border:0; background:#fff;}
+.nn-settings h2,.nn-settings h3 {margin:0; color:#1d1d1f; line-height:1.13;}
+.nn-settings h2 {font-size:clamp(26px,4vw,34px);letter-spacing:-.04em;}
+.nn-settings h3 {font-size:20px;letter-spacing:-.025em;margin-bottom:12px;}
+.nn-settings .ns-close {margin:0; border:0; width:38px; min-height:38px; border-radius:50%; font:25px/1 system-ui; color:#393a3c; background:#f5f5f7; cursor:pointer;}
+.nn-settings .ns-description,.nn-settings .ns-hint,.nn-settings .ns-status {font-size:14px; line-height:1.45; color:#5c605c; margin:9px 0 12px;}
+.nn-settings .ns-description {font-size:16px; margin:12px 0 20px;}
+.nn-settings .ns-status {font-weight:600; color:#343a31;}
+.nn-settings .ns-status:empty {display:none;}
+.nn-settings .ns-section {padding:20px 0; border-top:1px solid #e5e5e8; margin:0;}
+.nn-settings .ns-section:last-child {padding-bottom:0;}
+.nn-settings label {display:block; font-size:14px; font-weight:600; margin:10px 0 0;}
+.nn-settings label input:not([type=checkbox]),.nn-settings select {display:block; box-sizing:border-box; margin:5px 0 0; width:100%; min-width:0; min-height:43px; padding:9px 12px; background:#fff; border:1px solid #c9cacf; color:#1d1d1f; border-radius:10px; font:inherit; font-weight:400;}
+.nn-settings .ns-grid {display:grid; grid-template-columns:1fr 1.4fr; gap:12px;}
+.nn-settings .ns-actions {display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:14px;}
+.nn-settings .ns-primary,.nn-settings .ns-secondary {border-radius:100px; min-height:40px; padding:8px 16px; font:inherit; font-weight:700; font-size:14px; cursor:pointer;}
+.nn-settings .ns-primary {border:1px solid #277a17; background:#277a17; color:white;}
+.nn-settings .ns-secondary {border:1px solid #d5d8d2; background:white; color:#20251e;}
+.nn-settings button:disabled {opacity:.48; cursor:default;}
+.nn-settings .ns-check {display:flex;align-items:center;gap:8px;}
+.nn-settings .ns-check input {width:18px;height:18px;accent-color:#277a17;}
+.nn-settings .ns-details {background:#f5f5f7;padding:12px;border-radius:12px;margin:12px 0;}
+.nn-settings .ns-details summary {cursor:pointer;font-size:14px;}
+.nn-settings pre {font:13px/1.45 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:30dvh;overflow:auto;margin:.8em 0 0;}
+.nn-settings :focus-visible {outline:3px solid #277a17;outline-offset:3px;}
+@media (max-width:480px) {.nn-settings .ns-grid {grid-template-columns:1fr;gap:0;}.nn-settings .ns-actions {gap:6px;}}

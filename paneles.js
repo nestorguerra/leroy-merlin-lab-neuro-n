@@ -1,0 +1,427 @@
+/* Workshop screens. A participant route only requests its own assignment. */
+window.Panels = (() => {
+  "use strict";
+  const pane = () => document.getElementById("content");
+  const esc = text => String(text ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+  const enc = encodeURIComponent;
+  const nfmt = (v, digits = 2) => typeof v === "number" && Number.isFinite(v) ? v.toLocaleString("es-ES", {maximumFractionDigits:digits}) : "—";
+  const num = v => typeof v === "number" && Number.isFinite(v);
+  const local = () => window.Lab?.state?.mode === "local" || window.Lab?.mode === "local" || window.LocalAPI?.active === true;
+  const id = name => pane().querySelector('[data-id="' + name + '"]');
+  const errorMessage = error => String(error?.message || error || "No se pudo completar la operación.");
+  const roundUrl = r => "/api/rounds/" + enc(r.id);
+  const live = r => Lab.state.rounds.find(x => x.id === r.id) || r;
+  const median = values => {
+    const sorted = values.filter(num).sort((a,b) => a-b), length = sorted.length;
+    return length ? (sorted[Math.floor((length-1)/2)] + sorted[Math.floor(length/2)]) / 2 : null;
+  };
+  const button = (key, text, primary=false) => '<button type="button" class="pn-button' + (primary ? ' pn-primary':'') + '" data-id="' + key + '">' + esc(text) + '</button>';
+  const labels = ["Identifica la toma","Confunde toma y desagüe","Otro motivo","Ambiguo"];
+  const suggested = new Map(), jobs = new Map();
+  let stop = () => {};
+  function page(markup) {
+    stop(); stop = () => {};
+    pane().innerHTML = '<div class="pn">' + markup + '</div>';
+    return pane().firstElementChild;
+  }
+  function message(el, text, failed=false) {
+    if (!el) return;
+    el.textContent = text || "";
+    el.classList.toggle("pn-error", failed);
+  }
+  function handle(key, fn) {
+    const el = id(key);
+    if (!el) return;
+    el.addEventListener("click", async event => {
+      if (el.disabled) return;
+      el.disabled = true;
+      try { await fn(event); } catch (e) { message(id("feedback"), errorMessage(e), true); }
+      finally { if (el.isConnected) el.disabled = false; }
+    });
+  }
+  function saveFile(name, data, mime) {
+    const href = URL.createObjectURL(new Blob([data], {type:mime}));
+    const a = document.createElement("a");
+    a.href = href; a.download = name; document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
+  }
+  function artifactName(s) { return String(s || "ronda").replace(/[^a-z0-9áéíóúñ_-]+/gi, "-").slice(0,65); }
+  const randomId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), v=>v.toString(16).padStart(2,"0")).join("");
+  function safeMedia(src) {
+    if (typeof src !== "string") return "";
+    if (/^data:(video\/(mp4|webm)|audio\/(mpeg|mp3|wav|x-wav|wave|vnd.wave|webm));base64,[A-Za-z0-9+/=\s]+$/i.test(src)) return src;
+    try {
+      const connection = window.Lab?.getConnection?.();
+      const base = new URL(window.Lab?.mediaBase?.() || (connection?.server && connection?.url) || location.href,location.href);
+      const url = new URL(src,base);
+      return url.origin === base.origin && /^https?:$/.test(url.protocol) && /^\/api\/media\//.test(url.pathname) ? url.href : "";
+    } catch { return ""; }
+  }
+  function pieceView(p, label="Pieza asignada", time=null) {
+    if (!p) return '<p>La pieza no está disponible.</p>';
+    if (p.type === "text") {
+      const content = Array.isArray(p.cards) && p.cards.length
+        ? p.cards.map(c => '<div class="pn-step"><strong>' + esc(c.title) + '</strong><p>' + esc(c.text) + '</p></div>').join("")
+        : String(p.text || "").split(/\n\s*\n|\n/).map(x => x.trim()).filter(Boolean).map(x => '<p>' + esc(x) + '</p>').join("");
+      return '<div class="pn-stimulus" aria-label="'+esc(label)+'">' + content + '</div>';
+    }
+    const tag = p.type === "audio" ? "audio" : p.type === "video" ? "video" : null;
+    const url = safeMedia(p.dataUrl || p.url);
+    if (!tag || !url) return '<p>El archivo de esta pieza no está disponible.</p>';
+    return '<' + tag + ' class="pn-media" controls preload="metadata" playsinline aria-label="' + esc(label) + '" src="' + esc(url) + '"' +
+      (num(time) ? ' data-clip="' + time + '"' : '') + '></' + tag + '>';
+  }
+  function setClips() {
+    pane().querySelectorAll("[data-clip]").forEach(media => {
+      const seek = () => { if (Number.isFinite(media.duration)) media.currentTime = Math.max(0, Math.min(Number(media.dataset.clip), media.duration)); };
+      if (media.readyState) seek(); else media.addEventListener("loadedmetadata",seek,{once:true});
+    });
+  }
+  async function participant(code) {
+    const key = "lm-neuro-pair-" + code;
+    let token;
+    try {
+      token = localStorage.getItem(key) || randomId(); localStorage.setItem(key,token);
+    } catch {
+      page('<h1>Habilite el almacenamiento del navegador</h1><p>El taller lo necesita para conservar la asignación al recargar la página.</p>'); return;
+    }
+    const endpoint = "/api/join/" + enc(code);
+    const send = (action, data={}) => Lab.api(endpoint + (action ? "/" + action : ""), {participant:token, ...data});
+    let view = page('<div class="pn-part"><h1>Abriendo vuestra prueba…</h1><p role="status">Recuperando la asignación de la pareja.</p></div>');
+    let latest, busy = false;
+    function frame(title, content) {
+      return '<section class="pn-part"><h1 tabindex="-1">' + esc(title) + '</h1>' + content + '<p data-id="feedback" aria-live="polite"></p></section>';
+    }
+    async function move(action, fields, trigger) {
+      if (busy) return;
+      busy = true;
+      if (trigger) trigger.disabled = true;
+      try { const next = await send(action,fields); if (view.isConnected) await show(next); }
+      catch(e) { message(id("feedback"),errorMessage(e),true); if (trigger?.isConnected) trigger.disabled = false; }
+      finally { busy = false; }
+    }
+    async function show(s) {
+      latest = s;
+      if (!view.isConnected) return;
+      if (s.stage === "piece") {
+        view.innerHTML = frame("Revisad esta pieza", '<p class="pn-lead">Al terminar, resolveréis juntos un caso nuevo.</p>' + pieceView(s.piece) +
+          '<div class="pn-actions">'+button("next","Abrir el caso",true)+'</div>');
+        id("next").onclick = e => move("case",{},e.currentTarget);
+      } else if (s.stage === "case") {
+        view.innerHTML = frame("Tomad una decisión", '<form data-id="caseform"><fieldset disabled><legend>' + esc(s.question) +
+          '</legend>' + (s.options || []).map((o,i) => '<label class="pn-option"><input required type="radio" name="choice" value="'+i+'"><span>'+esc(o)+'</span></label>').join("") +
+          '</fieldset><button type="submit" class="pn-button pn-primary" disabled>Confirmar elección</button></form>');
+        const form = id("caseform"), field = form.querySelector("fieldset"), submit = form.querySelector("button");
+        form.onsubmit = e => { e.preventDefault(); const sel = form.querySelector(":checked"); if (sel) move("choose",{choice:Number(sel.value)},submit); };
+        const activate = async () => {
+          try { await send("visible"); if (form.isConnected) { field.disabled = false; submit.disabled = false; message(id("feedback"),""); } }
+          catch (e) { if (!form.isConnected) return; message(id("feedback"),errorMessage(e),true); const b = document.createElement("button"); b.className="pn-button"; b.textContent="Reintentar"; b.onclick=()=>{b.remove();activate();}; id("feedback").append(" ",b); }
+        };
+        requestAnimationFrame(activate);
+      } else if (s.stage === "reason") {
+        const draftKey = key + "-reason-" + token;
+        view.innerHTML = frame("Explicad vuestra decisión", '<form data-id="reasonform"><label class="pn-formlabel" for="pn-why">¿Qué dato de la pieza os llevó a elegirla?</label><textarea id="pn-why" rows="4" required maxlength="2000" placeholder="Escribid el dato o la instrucción que utilizasteis."></textarea><button type="submit" class="pn-button pn-primary">Entregar respuesta</button></form>');
+        const form = id("reasonform"), area = form.querySelector("textarea");
+        area.value = sessionStorage.getItem(draftKey) || "";
+        area.oninput = () => { area.setCustomValidity(""); sessionStorage.setItem(draftKey,area.value); };
+        form.onsubmit = async e => {
+          e.preventDefault(); const reason = area.value.trim();
+          if (!reason) { area.setCustomValidity("Escribid el motivo de la elección."); area.reportValidity(); return; }
+          await move("reason",{reason},form.querySelector("button"));
+          if (latest?.stage==="done") sessionStorage.removeItem(draftKey);
+        };
+      } else if (s.stage === "done") {
+        view.innerHTML = frame("Respuesta registrada", (s.portable ? '<p class="pn-lead">Descargad vuestra respuesta y devolved el archivo al equipo que os invitó.</p>' : '<p class="pn-lead">Habéis completado el caso. Ya podéis devolver el dispositivo.</p>') +
+          '<div class="pn-actions">' + (s.portable ? button("export-response","Descargar respuesta",true) : button("another","Empezar con otra pareja")) + '</div>');
+        handle("export-response",async () => { const data = await LocalAPI.exportResponse(code); saveFile("respuesta-"+artifactName(s.id)+".json",JSON.stringify(data),"application/json"); });
+        handle("another",async () => { localStorage.removeItem(key); await participant(code); });
+      } else { throw new Error("El estado de la respuesta es desconocido. Vuelva a abrir la invitación."); }
+      view.querySelector("h1")?.focus({preventScroll:true});
+    }
+    try {
+      const initial = await send("");
+      if (!view.isConnected) return;
+      await show(initial);
+      let hidden = false;
+      const interrupt = () => {
+        if (!view.isConnected || latest?.stage==="done" || hidden) return;
+        hidden = true; send("interrupt").catch(()=>{});
+      };
+      const visibility = () => { if (document.hidden) interrupt(); else hidden = false; };
+      document.addEventListener("visibilitychange",visibility); window.addEventListener("pagehide",interrupt);
+      stop = () => { document.removeEventListener("visibilitychange",visibility); window.removeEventListener("pagehide",interrupt); };
+    } catch(e) {
+      if(!view.isConnected) return;
+      view.innerHTML = frame("No se ha podido abrir la prueba",'<p>'+esc(errorMessage(e))+'</p>'+button("retry","Reintentar"));
+      handle("retry",()=>participant(code));
+    }
+  }
+  function roundHead(r, title, lead) {
+    return '<header class="pn-head"><p class="pn-kicker">' + esc(r.title || "Prueba A/B") + '</p><h1>'+esc(title)+'</h1><p class="pn-lead">'+esc(lead)+'</p></header>';
+  }
+  const feedback = '<p data-id="feedback" role="status" aria-live="polite"></p>';
+  const entries = r => Array.isArray(r.entries) ? r.entries : [];
+  function counts(r,v) {
+    const group = entries(r).filter(x=>x.variant===v);
+    const valid = group.filter(x=>Number.isInteger(x.choice) && x.choice>=0 && x.choice<r.options.length && typeof x.reason==="string" && x.reason.trim());
+    const timed = valid.filter(x=>!x.interrupted && num(x.decisionMs));
+    return {assigned:group.length, valid:valid.length, correct:valid.filter(x=>x.choice===r.correct).length, medianDecisionMs:median(timed.map(x=>x.decisionMs)), timed:timed.length, interrupted:group.filter(x=>x.interrupted).length, incomplete:group.length-valid.length, motives:valid};
+  }
+  function navigation(r) {
+    return '<div class="pn-actions">'+button("open-results","Ver informe")+button("correction","Corregir una escena")+'</div>';
+  }
+  function navigate(r, next) { return typeof Lab.go==="function" ? Lab.go(next.name,r) : next(r); }
+  async function update(r, next) {
+    await Lab.refresh(); return navigate(live(r),next);
+  }
+  function testing(r) {
+    const u = new URL(Lab.joinURL(r.joinCode),location.href);
+    const isOpen = r.status==="open", isClosed = r.status==="closed";
+    const intro = isOpen ? "La ronda está abierta. Entregue una invitación a cada pareja." : isClosed ? "La recogida de respuestas ha terminado." : "Al abrir la ronda quedarán fijados las piezas, el caso y el criterio de corrección.";
+    page(roundHead(r,"Prueba con parejas", intro) + '<section class="pn-box"><h2>'+(isOpen?"Invitar a una pareja":isClosed?"Ronda cerrada":"Abrir la ronda")+'</h2>'+
+      (isOpen ? (local() ? '<p>En este navegador, abra la evaluación y ceda el dispositivo. Para otro equipo, descargue una invitación distinta por pareja. Cada archivo contiene una sola pieza. Al terminar, incorpore su respuesta aquí.</p>' :
+        '<p>Comparta el enlace con las parejas evaluadoras. Cada pareja recibirá una sola pieza y responderá de forma anónima.</p>') +
+        '<div class="pn-actions"><a class="pn-button pn-primary" target="_blank" rel="noopener noreferrer" href="'+esc(u.href)+'">Abrir evaluación</a>'+
+          (local() ? button("invite","Descargar invitación para otra pareja") + button("import","Incorporar respuesta") : button("copy","Copiar enlace de participación")) + '</div>' +
+          (local() ? '<input hidden type="file" data-id="response-file" accept=".json,application/json">' : '<input readonly class="pn-url" aria-label="Enlace de participación" value="'+esc(u.href)+'">') :
+        isClosed ? '<p>Puede consultar el informe y preparar una nueva revisión.</p>' : '<p>Las parejas verán el caso después de consultar la pieza que les toque.</p>'+button("start","Abrir prueba con parejas",true))+
+      '</section><section class="pn-box"><h2>Participación</h2>'+progress(r)+'<div class="pn-actions">'+button("sync","Actualizar recuentos")+(isOpen?button("end","Cerrar ronda"):"")+'</div></section>'+navigation(r)+feedback);
+    handle("sync",()=>update(r,testing));
+    handle("open-results",()=>update(r,results));
+    handle("correction",()=>navigate(r,correct));
+    handle("start",async()=>{await Lab.api(roundUrl(r)+"/open",{});await update(r,testing);});
+    handle("end",async()=>{if(!window.confirm("¿Cerrar esta ronda? Las parejas pendientes ya no podrán entregar su respuesta."))return;await Lab.api(roundUrl(r)+"/close",{});await update(r,testing);});
+    handle("copy",async()=>{try{await navigator.clipboard.writeText(u.href);message(id("feedback"),"Enlace copiado.");}catch{pane().querySelector(".pn-url").select();message(id("feedback"),"Enlace seleccionado para copiar.");}});
+    handle("invite",async()=>{const out=await LocalAPI.exportInvite(r.id); saveFile("invitacion-"+artifactName(out.id || randomId().slice(0,8))+".json",JSON.stringify(out),"application/json"); await update(r,testing); message(id("feedback"),"Invitación preparada. En el otro dispositivo, abra la app y elija «Abrir invitación».");});
+    handle("import",()=>id("response-file").click());
+    id("response-file")?.addEventListener("change",async e=>{
+      try{const file=e.target.files[0]; if(!file)return;if(file.size>1024*1024)throw new Error("El archivo de respuesta es demasiado grande."); const out=await LocalAPI.importResponse(r.id,JSON.parse(await file.text()));await update(r,testing);message(id("feedback"),out.duplicate?"Esta respuesta ya estaba incorporada.":"Respuesta incorporada.");}
+      catch(e){message(id("feedback"),errorMessage(e),true);}finally{e.target.value="";}
+    });
+  }
+  function progress(r) {
+    return '<div class="pn-counts">' + ["A","B"].map(v=>{const c=counts(r,v);return '<div><span>Versión '+v+'</span><strong>'+c.valid+' / '+c.assigned+'</strong><small>respuestas completas / parejas asignadas</small></div>';}).join("") + '</div>';
+  }
+  function evidence(r,v) {
+    const c=counts(r,v), percent=c.valid?Math.round(100*c.correct/c.valid):null;
+    return '<div class="pn-stat"><h3>Versión '+v+'</h3><div class="pn-big">'+(c.valid?c.correct+' / '+c.valid:"Pendiente")+'</div>'+
+      (c.valid?'<p>'+percent+' % de aciertos entre las respuestas completas.</p>':'<p>Aún no hay respuestas completas.</p>')+
+      '<dl class="pn-values"><dt>Parejas asignadas</dt><dd>'+c.assigned+'</dd><dt>Respuestas completas</dt><dd>'+c.valid+'</dd><dt>'+ (r.status==="closed"?"Sin completar al cierre":"Por completar") +'</dt><dd>'+c.incomplete+'</dd><dt>Con interrupciones</dt><dd>'+c.interrupted+'</dd><dt>Mediana de decisión</dt><dd>'+(c.medianDecisionMs==null?"Pendiente":nfmt(c.medianDecisionMs/1000,1)+" s")+'</dd></dl>'+
+      '<small>Tiempo calculado con '+c.timed+' respuesta'+(c.timed===1?"":"s")+' completa'+(c.timed===1?"":"s")+' sin interrupciones.</small></div>';
+  }
+  function decision(r) {
+    const A=counts(r,"A"), B=counts(r,"B");
+    if (!A.valid || !B.valid) return "Recoger al menos una decisión completa por versión antes de elegir qué escena revisar.";
+    const pa=A.correct/A.valid,pb=B.correct/B.valid;
+    if(pa===pb) return "El porcentaje de aciertos coincide en esta ronda. Revise las justificaciones antes de decidir qué escena editar.";
+    return "La versión "+(pa>pb?"A":"B")+" tuvo mayor proporción de aciertos en esta ronda. Revise qué dato citaron las parejas y contraste el cambio con un caso nuevo.";
+  }
+  function motiveTable(r){
+    const rows = entries(r);
+    if (!rows.length) return '<p>Todavía no hay decisiones registradas.</p>';
+    return '<div class="pn-scroll"><table><thead><tr><th>Pareja</th><th>Versión</th><th>Elección y motivo</th><th>Exposición / decisión / motivo</th></tr></thead><tbody>'+
+      rows.map((x,i)=>'<tr><th scope="row">'+(i+1)+'</th><td>'+esc(x.variant)+'</td><td>'+(Number.isInteger(x.choice)?'<strong>'+esc(r.options[x.choice])+'</strong>':'Elección pendiente')+
+        (x.reason?'<p>'+esc(x.reason)+'</p>':'<p>Motivo pendiente</p>')+(x.label?'<small>'+esc(x.label)+'</small>':'')+'</td><td>'+[x.exposureMs,x.decisionMs,x.reasonMs].map(t=>num(t)?nfmt(t/1000,1)+" s":"—").join(" / ")+(x.interrupted?"<small>Interrupción registrada</small>":"")+'</td></tr>').join("")+'</tbody></table></div>';
+  }
+  function figures(res, job) {
+    const cols=["A","B","difference"];
+    function figure(k) {
+      const src=res.maps?.[k];
+      const recognized = typeof src==="string" && /^data:image\/png;base64,[A-Za-z0-9+/=\s]+$/.test(src);
+      if (!recognized) return "";
+      const maximum=k==="difference"?res.scales?.difference:res.scales?.signal;
+      const name=k==="difference"?"B − A":"Versión "+k;
+      return '<figure><a href="'+src+'" download="mapa-'+esc(k)+'-'+artifactName(job.id)+'.png" title="Descargar mapa con su escala"><img src="'+src+'" alt="Predicción cortical para '+name+', ambos hemisferios"></a><figcaption><strong>'+name+'</strong><br>Escala de −'+nfmt(maximum,4)+' a +'+nfmt(maximum,4)+' · Media '+nfmt(res.numeric?.[k],4)+'<br>'+nfmt(res.interval?.[0])+'–'+nfmt(res.interval?.[1])+' s · unidades relativas del modelo</figcaption></figure>';
+    }
+    return '<h3>Predicción de señal BOLD para el sujeto medio</h3><p>La señal BOLD está relacionada con los cambios de oxigenación de la sangre. Estos mapas proceden de una predicción de TRIBE v2.</p><div class="pn-figures">'+cols.map(figure).join("")+'</div><p>'+esc(res.summary)+'</p>'+
+      '<p>En B − A, un valor positivo indica una predicción mayor en B. Ventana de '+nfmt(res.interval?.[0])+' a '+nfmt(res.interval?.[1])+' s. '+nfmt(res.matched,0)+' tiempos emparejados. Sin correspondencia en A: '+nfmt(res.excluded?.A,0)+'. En B: '+nfmt(res.excluded?.B,0)+'.</p>'+
+      '<dl class="pn-values"><dt>Fragmento A</dt><dd>'+esc(res.excerpts?.A||"Consulte la pieza en el tramo indicado.")+'</dd><dt>Fragmento B</dt><dd>'+esc(res.excerpts?.B||"Consulte la pieza en el tramo indicado.")+'</dd></dl>'+
+      '<p><strong>Pregunta editorial.</strong> ¿Qué instrucción o cambio de escena explica que merezca la pena volver a probar este tramo?</p>'+distances(res.distance)+
+      '<details><summary>Ficha de la ejecución</summary><p>Identificador '+esc(job.id)+' · Alineación '+(res.aligned==="landmark"?"al requisito":"al inicio")+'.</p><pre>'+esc(JSON.stringify(res.metadata||{},null,2))+'</pre></details>';
+  }
+  function distances(rows) {
+    if(!Array.isArray(rows) || !rows.length)return "";
+    const data=rows.filter(x=>num(x.time)&&num(x.value));if(!data.length)return "";
+    const width=640,height=88, min=data[0].time,max=data[data.length-1].time, high=data.reduce((v,p)=>Math.max(v,p.value),0);
+    const pts=data.map(p=>[4+(p.time-min)/(max-min||1)*(width-8),height-4-p.value/(high||1)*(height-10)].join(",")).join(" ");
+    return '<h3>Cuánto difieren los patrones predichos</h3><svg class="pn-curve" role="img" aria-label="Raíz de la diferencia cuadrática media entre patrones. Valores en la tabla." viewBox="0 0 '+width+' '+height+'" preserveAspectRatio="none"><polyline points="'+pts+'" fill="none" stroke="#424c79" stroke-width="2"/></svg><div class="pn-axis"><span>'+nfmt(min)+' s</span><span>'+nfmt(max)+' s</span></div><details><summary>Ver tiempos y distancias</summary><div class="pn-scroll"><table><thead><tr><th>Tiempo (s)</th><th>Distancia RMS (unidades relativas)</th></tr></thead><tbody>'+data.map(x=>'<tr><td>'+nfmt(x.time,2)+'</td><td>'+nfmt(x.value,5)+'</td></tr>').join("")+'</tbody></table></div></details>';
+  }
+  function inferenceBox(r,j) {
+    const m=Lab.state.motor||{}, res=j?.result;
+    if(j?.status==="done" && res) return figures(res,j);
+    let status = j?.message || m.message || "TRIBE v2 pendiente de autorización";
+    if (m.enabled && !j) status="El motor está disponible. Compare las dos piezas para generar los mapas.";
+    return '<div class="pn-notice"><strong>'+esc(status)+'</strong><p>El informe del taller puede consultarse con las respuestas disponibles.</p></div>';
+  }
+  function editorialReading(r,j) {
+    const A=counts(r,"A"),B=counts(r,"B");
+    const res=j?.status==="done" ? j.result : null;
+    const out=[];
+    const answered = A.valid+B.valid;
+    if(answered){
+      const recorded=["A","B"].map(v=>{const c=v==="A"?A:B;return c.valid?("En "+v+", "+c.correct+" de "+c.valid+" parejas eligieron «"+r.options[r.correct]+"»."):("En "+v+" aún falta una respuesta completa.");}).join(" ");
+      out.push("<p>"+esc(recorded)+"</p>");
+      const incorrect = [...A.motives,...B.motives].filter(x=>x.choice!==r.correct);
+      if(incorrect.length) {
+        const counter=new Map();
+        for(const x of incorrect)counter.set(x.choice,(counter.get(x.choice)||0)+1);
+        const top=[...counter].sort((a,b)=>b[1]-a[1]);
+        const repeated=top.filter(x=>x[1]===top[0][1]);
+        const finding=repeated.map(([choice,ct])=>"«"+r.options[choice]+"» ("+ct+" de "+incorrect.length+")").join(", ");
+        out.push("<p><strong>Elecciones que conviene revisar.</strong> "+esc(finding)+". Consulte sus motivos para conocer el dato que utilizaron.</p>");
+      }
+    }
+    const start=res?.interval?.[0],end=res?.interval?.[1];
+    if(res?.comparable && num(start) && num(end)){
+      const range=(res.distance||[]).filter(p=>num(p.time)&&num(p.value)&&p.time>=start&&p.time<end);
+      if(range.length){
+        const peak=range.reduce((a,b)=>b.value>a.value?b:a);
+        const line=peak.value===0?"Los patrones coinciden en los "+range.length+" tiempos emparejados de esta ventana.":"Dentro de la ventana seleccionada, la mayor distancia entre patrones se sitúa en "+nfmt(peak.time,2)+" s (RMS "+nfmt(peak.value,5)+").";
+        out.push("<p><strong>Tramo de la predicción.</strong> "+esc(line)+" Revise la instrucción y el contexto de ambas piezas en ese instante.</p>");
+      }
+    }
+    out.push("<p><strong>Hipótesis para la siguiente edición.</strong> "+esc(r.hypothesis || "El cambio de escena podría ayudar al cliente a identificar el requisito.")+"</p>");
+    return out.join("");
+  }
+  function reportText(r,j) {
+    const changed = r.change || "Cambio pendiente de definir", focus = r.anchor || "la escena en que aparece el requisito";
+    const text = suggested.get(r.id);
+    return '<section><h2>¿Qué cambiamos?</h2><dl class="pn-values"><dt>Decisión del cliente</dt><dd>'+esc(r.objective)+'</dd><dt>Cambio entre las piezas</dt><dd>'+esc(changed)+'</dd><dt>Hipótesis editorial</dt><dd>'+esc(r.hypothesis)+'</dd><dt>Métrica principal</dt><dd>'+esc(r.metric)+'</dd><dt>Caso de transferencia</dt><dd>'+esc(r.question)+'</dd><dt>Respuesta prevista</dt><dd>'+esc(r.options[r.correct])+'</dd><dt>Criterio para el motivo</dt><dd>'+esc(r.criterion)+'</dd></dl>'+
+      (r.parentId?'<p>Revisión de la ronda '+esc(r.parentId)+'. Motivo del cambio: '+esc(r.revisionReason)+'. Respuesta esperada: '+esc(r.expected)+'.</p>':'')+'</section>'+
+      '<section><h2>¿Qué ocurrió en el taller?</h2><div class="pn-pair">'+evidence(r,"A")+evidence(r,"B")+'</div><h3>Decisiones de las parejas</h3>'+motiveTable(r)+'</section>'+
+      '<section><h2>¿Dónde difieren las predicciones?</h2>'+inferenceBox(r,j)+'</section>'+
+      '<section><h2>¿Qué significa para la pieza?</h2>'+editorialReading(r,j)+'<p>'+esc(decision(r))+'</p><p><strong>Tramo que revisar.</strong> '+esc(focus)+'.</p><p><strong>Siguiente prueba.</strong> Mantenga la decisión objetivo, corrija una escena y pida a otras parejas que apliquen el requisito en un caso nuevo.</p>'+
+      (text?'<h3>Borrador editorial asistido por IA</h3><p class="pn-verbatim">'+esc(text)+'</p>':'')+'</section>'+
+      '<footer>'+(r.fictional||r.example?'Material ficticio del taller · ':'')+'Ronda '+esc(r.id)+' · '+esc(r.status==="closed"?"Cerrada":r.status==="open"?"Abierta":"Preparada")+' · '+esc(r.A.type)+' / '+esc(r.B.type)+'. Las decisiones y los motivos proceden de las parejas. Los valores corticales, si están disponibles, proceden del modelo.</footer>';
+  }
+  const exportCss = 'html{color:#1d1d1f;background:white;font:16px/1.5 system-ui,sans-serif}body{max-width:980px;margin:40px auto;padding:0 24px}h1{font-size:38px;line-height:1.04}h2{font-size:24px;margin-top:1.5em}h3{font-size:18px}section{border-top:1px solid #ddd;margin-top:22px;padding-top:8px}dt,strong,summary{font-weight:bold}dd{margin:0 0 .55em}.pn-pair,.pn-figures{display:flex;flex-wrap:wrap;gap:12px}.pn-stat,figure{flex:1;min-width:190px;padding:12px;margin:0;border:1px solid #ccc;border-radius:12px}.pn-big{font-size:28px}.pn-figures img,.pn-curve{width:100%;height:auto}.pn-curve{height:88px}.pn-axis{display:flex;justify-content:space-between}table{width:100%;border-collapse:collapse;font-size:.88rem}td,th{padding:7px;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}p,td,dd,pre{overflow-wrap:anywhere;white-space:pre-wrap}td p{margin:4px 0}td small{display:block}footer,small{font-size:.83rem;color:#48484b}footer{margin-top:24px}figure,tr,.pn-stat{break-inside:avoid}h2,h3{break-after:avoid}@page{margin:15mm}@media print{body{margin:0;padding:0}details:not([open])>summary{display:none}details[open]>summary{display:block;font-weight:bold}}';
+  function exportDoc(r,j) {
+    const title="Informe de neuromarketing de contenidos";
+    const summary='<header><p>Leroy Merlin Lab Neuro N</p><h1>'+title+'</h1><h2>'+esc(r.title)+'</h2><p>'+esc(r.objective)+'</p><p><strong>Decisión práctica.</strong> '+esc(decision(r))+'</p><small>Exportación del '+esc(new Date().toLocaleString("es-ES"))+'</small></header>';
+    let body = reportText(r,j) + '<section><h2>Material de la ronda</h2>'+["A","B"].map(v=>{const p=r[v];return '<h3>Versión '+v+'</h3>'+(p.type==="text"?pieceView(p,"Versión "+v):'<p>'+esc(p.name||"Archivo multimedia")+' · '+esc(p.mime||p.type)+(num(p.duration)?" · "+nfmt(p.duration)+" s":"")+'</p>');}).join("")+'</section>';
+    body = body.replaceAll("<details><summary>Ficha","<details open><summary>Ficha");
+    /* Numeric time series remain expandable in the standalone file. */
+    return '<!doctype html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>'+title+' · '+esc(r.title)+'</title><style>'+exportCss+'</style><body>'+summary+body+'</body></html>';
+  }
+  async function printDoc(r,j) {
+    const frame=document.createElement("iframe"); frame.title="Informe para imprimir";frame.className="pn-printframe";
+    const loaded=new Promise(resolve=>frame.onload=resolve); frame.srcdoc=exportDoc(r,j);document.body.append(frame);await loaded;
+    await Promise.all([...frame.contentDocument.images].map(img=>img.decode?.().catch(()=>{})));
+    frame.contentWindow.focus(); frame.contentWindow.print();setTimeout(()=>frame.remove(),120000);
+  }
+  function colabTools() {
+    if(!local() || typeof window.LocalAPI?.exportAnalysisInput !== "function") return "";
+    const path = location.pathname.split("/").filter(Boolean)[0];
+    const account = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/i)?.[1];
+    const notebook = account && path && /^[a-z0-9_-]+$/i.test(path) ?
+      'https://colab.research.google.com/github/'+account+'/'+path+'/blob/main/motor_colab.ipynb' : null;
+    const link=notebook ? '<a class="pn-button" target="_blank" rel="noopener noreferrer" href="'+notebook+'">Abrir cuaderno en Colab</a>' : '<a class="pn-button" download="motor_colab.ipynb" href="./motor_colab.ipynb">Descargar cuaderno de Colab</a>';
+    return '<section class="pn-box"><h2>Analizar las piezas en Colab</h2><p>Descargue las piezas, ejecute el cuaderno en su sesión privada con GPU e importe el archivo de mapas. Las huellas del contenido permiten comprobar que el resultado corresponde a esta ronda.</p><div class="pn-actions">'+button("colab-export","Descargar piezas para Colab",true)+link+button("colab-import","Importar mapas de Colab")+'</div><input hidden type="file" data-id="colab-file" accept=".json,application/json"><p data-id="colab-feedback" role="status"></p></section>';
+  }
+  function bindColab(r, receive) {
+    handle("colab-export",async()=>{const out=await LocalAPI.exportAnalysisInput(r.id); saveFile("piezas-colab-"+artifactName(r.id)+".json",JSON.stringify(out),"application/json");message(id("colab-feedback"),"Piezas descargadas. Cargue este archivo cuando se lo pida el cuaderno.");});
+    handle("colab-import",()=>id("colab-file").click());
+    id("colab-file")?.addEventListener("change",async e=>{
+      const file=e.target.files[0]; if(!file)return;
+      const submit=id("colab-import");submit.disabled=true;
+      try{if(file.size>100*1024*1024)throw new Error("El archivo supera el límite de 100 MiB.");message(id("colab-feedback"),"Comprobando las piezas y los mapas…");const out=await LocalAPI.importAnalysis(r.id,JSON.parse(await file.text()));await Lab.refresh();await receive(out);}
+      catch(error){message(id("colab-feedback"),errorMessage(error),true);}finally{e.target.value="";if(submit.isConnected)submit.disabled=false;}
+    });
+  }
+  function viewer(r,j) {
+    if(j?.status!=="done" || !j.result)return "";
+    const res=j.result, start=res.interval?.[0]??0,end=res.interval?.[1]??1;
+    if(j.portable){
+      const views=Array.isArray(j.portableViews)?j.portableViews:[];
+      if(views.length<2)return "";
+      const names={lateral:"Lateral",medial:"Medial",dorsal:"Superior",ventral:"Inferior"};
+      return '<div class="pn-box"><form class="pn-viewform" data-id="snapshot"><label>Vistas calculadas en Colab<select name="snapshot">'+views.map((v,i)=>'<option value="'+esc(Number.isInteger(v.index)?v.index:i)+'"'+((j.snapshot??0)===(v.index??i)?" selected":"")+'>'+esc((names[v.view]||v.view||"Mapa")+" · "+nfmt(v.interval?.[0])+"–"+nfmt(v.interval?.[1])+" s · "+(v.aligned==="landmark"?"al requisito":"al inicio")+(v.angle?" · giro "+v.angle+"°":""))+'</option>').join("")+'</select></label><button type="submit" class="pn-button">Abrir vista</button></form></div>';
+    }
+    return '<details class="pn-box"><summary>Explorar otros tramos y vistas</summary><form data-id="viewform" class="pn-viewform">'+
+      '<label>Desde (s)<input name="start" type="number" step="any" value="'+esc(start)+'" required></label><label>Hasta (s)<input name="end" type="number" step="any" value="'+esc(end)+'" required></label>'+
+      '<label>Giro (°)<input name="angle" type="number" step="1" min="-180" max="180" value="'+esc(res.angle||0)+'"></label>'+
+      '<label>Hito A (s)<input name="a" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(r.landmarks?.A??(res.aligned==="landmark"?res.offsets?.A:""))+'"></label><label>Hito B (s)<input name="b" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(r.landmarks?.B??(res.aligned==="landmark"?res.offsets?.B:""))+'"></label>'+
+      '<label>Alineación<select name="align"><option value="start">Al inicio</option><option value="landmark"'+(res.aligned==="landmark"?" selected":"")+'>Al requisito</option></select></label>'+
+      '<label>Vista cortical<select name="view">'+[["lateral","Lateral"],["medial","Medial"],["dorsal","Superior"],["ventral","Inferior"]].map(([value,label])=>'<option value="'+value+'"'+((j.view||res.view)===value?" selected":"")+'>'+label+'</option>').join("")+'</select></label>'+
+      '<button class="pn-button" type="submit">Aplicar ventana</button></form></details>';
+  }
+  function material(r,j) {
+    const start=j?.result?.interval?.[0], offsets=j?.result?.offsets||{};
+    return '<details class="pn-box"><summary>Volver a las piezas y a la escena</summary><p>'+esc(r.anchor||"Revise las dos versiones antes de decidir qué escena corregir.")+'</p><div class="pn-pair">'+["A","B"].map(v=>'<div class="pn-inspect"><h3>Versión '+v+'</h3>'+pieceView(r[v],"Versión "+v,num(start)?start+(offsets[v]||0):null)+'</div>').join("")+'</div></details>';
+  }
+  function blindReview(r) {
+    const motives=entries(r).filter(x=>x.reason);
+    if(!motives.length) return "";
+    const customLabels = !(r.criterion+" "+r.options[r.correct]).toLowerCase().includes("toma") ? ["Aplica el criterio","Confunde el criterio","Otro motivo","Ambiguo"] : labels;
+    return '<details class="pn-box"><summary>Revisar los motivos a ciegas</summary><p>Valore cada motivo según este criterio: '+esc(r.criterion)+'. En esta revisión se ocultan la versión y la elección.</p><div class="pn-review">'+
+      motives.slice().sort((a,b)=>String(a.id).localeCompare(String(b.id))).map(x=>'<div data-entry="'+esc(x.id)+'"><blockquote>'+esc(x.reason)+'</blockquote><label>Etiqueta<select data-label><option value="">Sin revisar</option>'+[...new Set([...customLabels,...(x.label?[x.label]:[])])].map(t=>'<option'+(x.label===t?" selected":"")+'>'+esc(t)+'</option>').join("")+'</select></label><div class="pn-actions"><button type="button" class="pn-button" data-keep>Guardar etiqueta</button>'+
+      (customLabels===labels && window.Settings?.hasDecisions?.()?'<button type="button" class="pn-button" data-suggest>Proponer con Decisions</button>':'')+'</div><small role="status" data-review-status></small></div>').join("")+'</div></details>';
+  }
+  function bindReview(r) {
+    pane().querySelectorAll("[data-entry]").forEach(card=>{
+      const entry=entries(r).find(x=>String(x.id)===card.dataset.entry), select=card.querySelector("[data-label]");
+      card.querySelector("[data-keep]").onclick=async e=>{
+        const trigger=e.currentTarget;trigger.disabled=true;
+        try{await Lab.api(roundUrl(r)+"/label",{entryId:entry.id,label:select.value});await Lab.refresh();entry.label=select.value;
+          const report=id("report");if(report)report.innerHTML=reportText(r,jobs.get(r.id));
+          message(card.querySelector("[data-review-status]"),"Etiqueta guardada.");}
+        catch(e){message(card.querySelector("[data-review-status]"),errorMessage(e),true);}finally{trigger.disabled=false;}
+      };
+      const btn=card.querySelector("[data-suggest]");if(btn)btn.onclick=async()=>{
+        btn.disabled=true;try{const suggestion=await Settings.label(entry.reason);if(!suggestion)return;const found=[...select.options].find(x=>x.value.toLowerCase()===suggestion.toLowerCase());if(found)select.value=found.value;message(card.querySelector("[data-review-status]"),"Propuesta pendiente de su revisión.");}catch(e){message(card.querySelector("[data-review-status]"),errorMessage(e),true);}finally{btn.disabled=false;}
+      };
+    });
+  }
+  async function results(r) {
+    let j=jobs.get(r.id), jobId=r.analysisId||j?.id;
+    const token=page(roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title));
+    function paint() {
+      if(!token.isConnected)return;
+      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+'<div class="pn-decision"><strong>Decisión práctica</strong><p>'+esc(decision(r))+'</p></div><div class="pn-actions">'+button("download","Descargar informe HTML",true)+button("pdf","Imprimir o guardar PDF")+button("sync","Actualizar datos")+'</div><article data-id="report" class="pn-report">'+reportText(r,j)+'</article>'+viewer(r,j)+colabTools()+material(r,j)+blindReview(r)+
+        '<div class="pn-actions">'+button("testing","Ver prueba con parejas")+button("correction","Corregir una escena")+
+        (Lab.state.motor?.enabled && !["running","queued","done"].includes(j?.status)?button("analyze","Comparar mis dos piezas"):"")+
+        (window.Settings?.improveReport?button("ai","Redactar interpretación con IA"):"")+'</div>'+feedback;
+      handle("sync",()=>update(r,results));
+      handle("download",()=>saveFile("informe-"+artifactName(r.id)+".html",exportDoc(r,j),"text/html;charset=utf-8"));
+      handle("pdf",()=>printDoc(r,j));
+      handle("testing",()=>navigate(r,testing));
+      handle("correction",()=>navigate(r,correct));
+      handle("analyze",async()=>{j=await Lab.api(roundUrl(r)+"/analysis",{});jobId=j.id; jobs.set(r.id,j);await update(r,results);});
+      handle("ai",async()=>{
+        if(window.Settings?.ready && !Settings.ready()){Settings.open();return;}
+        const filter=c=>({assigned:c.assigned,valid:c.valid,correct:c.correct,medianDecisionMs:c.medianDecisionMs});
+        const dist=j?.result?.distance||[];const mean=dist.length?dist.reduce((s,x)=>s+x.value,0)/dist.length:null;
+        const ev={objective:r.objective,change:r.change,question:r.question,hypothesis:r.hypothesis,metric:r.metric,counts:{A:filter(counts(r,"A")),B:filter(counts(r,"B"))},cortical:{available:j?.status==="done",interval:j?.result?.interval||null,distance:mean}};
+        const text=await Settings.improveReport(ev);if(text){suggested.set(r.id,text);paint();message(id("feedback"),"Borrador incorporado al informe. Puede guardarlo con «Descargar informe HTML».");}
+      });
+      bindColab(r,async out=>{j=out;jobId=out.id;jobs.set(r.id,j); r=live(r);paint();message(id("colab-feedback"),"Mapas incorporados al informe de esta ronda.");});
+      const snaps=id("snapshot");if(snaps)snaps.onsubmit=async e=>{e.preventDefault();const ix=Number(new FormData(snaps).get("snapshot"));const btn=snaps.querySelector("button");btn.disabled=true;try{const next=await Lab.api("/api/analysis/"+enc(jobId)+"?snapshot="+ix);if(!token.isConnected)return;j=next;j.snapshot=ix;jobs.set(r.id,j);paint();}catch(err){message(id("feedback"),errorMessage(err),true);}finally{btn.disabled=false;}};
+      const f=id("viewform");if(f)f.onsubmit=async e=>{
+        e.preventDefault();const query=new URLSearchParams(new FormData(f)),send=f.querySelector("button");for(const key of ["a","b"])if(!query.get(key))query.delete(key);
+        if(Number(query.get("end"))<=Number(query.get("start"))){message(id("feedback"),"El final del tramo debe ser posterior al inicio.",true);return;}
+        send.disabled=true;try{const next=await Lab.api("/api/analysis/"+enc(jobId)+"?"+query);if(!token.isConnected)return;j=next;j.view=query.get("view");jobs.set(r.id,j);paint();id("report").querySelector("figure")?.scrollIntoView({block:"center"});}
+        catch(e){message(id("feedback"),errorMessage(e),true);}finally{send.disabled=false;}
+      };
+      setClips();bindReview(r);
+    }
+    paint();
+    if(!jobId)return;
+    let timer;
+    stop=()=>clearTimeout(timer);
+    async function poll() {
+      if(!token.isConnected)return;
+      try{const next=await Lab.api("/api/analysis/"+enc(jobId));if(!token.isConnected)return;j=next;jobs.set(r.id,j);paint();if(["running","queued"].includes(j.status))timer=setTimeout(poll,2600);}
+      catch(e){if(token.isConnected)message(id("feedback"),errorMessage(e),true);}
+    }
+    if(!j || j.status==="running" || j.status==="queued") await poll();
+  }
+  function correct(r) {
+    const closed=r.status==="closed";
+    page(roundHead(r,"Corregir una escena",closed?"Prepare una revisión con una sola modificación. La ronda original seguirá disponible.":r.status==="draft"?"Para corregir una escena a partir de las decisiones observadas, abra primero la prueba con parejas.":"Cierre la ronda para fijar sus resultados antes de preparar la revisión.")+
+      '<section class="pn-box"><h2>Qué probar a continuación</h2><p>'+esc(decision(r))+'</p><dl class="pn-values"><dt>Cambio evaluado</dt><dd>'+esc(r.change)+'</dd><dt>Escena señalada</dt><dd>'+esc(r.anchor||"Por seleccionar al preparar la revisión.")+'</dd></dl><div class="pn-actions">'+
+      (closed?button("edit","Preparar versión corregida",true):r.status==="draft"?button("begin","Ir a la prueba con parejas",true):button("close","Cerrar ronda y preparar revisión",true))+button("results","Volver al informe")+'</div></section>'+material(r,jobs.get(r.id))+feedback);
+    handle("begin",()=>navigate(r,testing));handle("edit",()=>Lab.renderPrepare(r));handle("results",()=>navigate(r,results));
+    handle("close",async()=>{if(!window.confirm("¿Cerrar esta ronda y preparar una nueva revisión?"))return;await Lab.api(roundUrl(r)+"/close",{});await Lab.refresh();Lab.renderPrepare(live(r));});setClips();
+  }
+  return {participant, testing, results, correct};
+})();

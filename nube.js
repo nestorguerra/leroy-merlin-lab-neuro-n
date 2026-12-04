@@ -6,6 +6,7 @@
   const protocol = 'neuro-n-cloud-v1';
   const probes = new Map();
   const starts = new Map();
+  const queues = new Map();
   const resultLimit = 100 * 1024 * 1024;
   let configuration;
 
@@ -115,6 +116,62 @@
     return validateJob(await json(route(round,session),{capability:session.capability,timeout:18000}),round);
   }
 
+  // Gradio assigns GPU quota to the visitor who opens its queue. The one-use
+  // ticket carries no materials and cannot read the private job or its result.
+  async function gradioQueue(roundId,endpoint,ticket) {
+    const url=new URL('/gradio_api/call/run',endpoint).href;
+    const event=await json(url,{data:{data:[roundId,ticket]},timeout:45000});
+    if (!/^[a-f0-9]{32}$/.test(event.event_id)) throw new Error('La cola no devolvió un identificador de ejecución válido.');
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),3600000);
+    try {
+      const response=await fetch(url+'/'+event.event_id,{headers:{Accept:'text/event-stream'},credentials:'omit',
+        cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',signal:controller.signal});
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('text/event-stream')) throw new Error('No se pudo abrir la cola de GPU del taller.');
+      const reader=response.body.getReader(), decoder=new TextDecoder();
+      let buffer='', name='';
+      try {
+        while(true){
+          const part=await reader.read();
+          if(part.done) break;
+          buffer+=decoder.decode(part.value,{stream:true});
+          let newline;
+          while((newline=buffer.indexOf('\n'))!==-1) {
+            const line=buffer.slice(0,newline).trimEnd();
+            buffer=buffer.slice(newline+1);
+            if(line.startsWith('event:')) name=line.slice(6).trim();
+            if(line===''){
+              if(name==='complete')return;
+              if(name==='error')throw new Error('La cola de GPU comunicó un error.');
+              name='';
+            }
+          }
+          if(buffer.length>65536)throw new Error('Respuesta inválida de la cola de GPU.');
+        }
+      } finally {await reader.cancel().catch(()=>{});}
+      throw new Error('Se interrumpió la conexión con la cola de GPU.');
+    } finally {clearTimeout(timer);}
+  }
+
+  function dispatch(round,session,grant) {
+    if(grant.protocol!=='gradio-queue-v1' || !/^[a-f0-9]{64}$/.test(grant.ticket)) throw new Error('El motor devolvió un billete de cola inválido.');
+    const previous=queues.get(round.id);
+    if(previous?.ticket===grant.ticket) {
+      if(previous.error)throw new Error(previous.error);
+      return;
+    }
+    const entry={ticket:grant.ticket};
+    queues.set(round.id,entry);
+    const run=()=>gradioQueue(round.id,session.endpoint,grant.ticket);
+    const pending=navigator.locks ? navigator.locks.request('neuro-gradio-'+round.id,{ifAvailable:true},lock=>{
+      if(lock)return run();
+      // Another tab is keeping this GPU reservation alive. Check again if the
+      // server asks for dispatch after that tab has been closed.
+      queues.delete(round.id);
+    }) : run();
+    pending.catch(()=>{entry.error='La cola de GPU se ha interrumpido. Vuelva a comprobar el trabajo para recuperarlo.';});
+  }
+
   async function submit(round,service) {
     if (starts.has(round.id)) return starts.get(round.id);
     const sending = (async () => {
@@ -163,6 +220,7 @@
       if (!live()) return;
       if (job.status === 'error') throw new Error(job.message || 'El motor no pudo terminar el cálculo.');
       if (job.status === 'done') {
+        queues.delete(round.id);
         message('Comprobando los mapas y las huellas SHA-256 de ambas piezas…');
         const bundle=await json(route(round,session)+'/result',{capability:session.capability,timeout:90000,maxBytes:resultLimit});
         if (bundle?.job?.id !== job.id) throw new Error('La ficha de resultados no coincide con la ejecución solicitada.');
@@ -170,6 +228,7 @@
         if (live()) await receive(saved);
         return;
       }
+      if (job.dispatch) dispatch(round,session,job.dispatch);
       message(job.message || 'El motor está calculando las dos piezas.');
       setTimeout(async()=>{
         if (!live()) return;
@@ -178,6 +237,7 @@
     }
     async function inspect(refresh=false) {
       if (!live()) return;
+      if (refresh && queues.get(round.id)?.error) queues.delete(round.id);
       actions.replaceChildren();
       message(refresh?'Buscando el motor web. El arranque puede tardar un minuto…':'Comprobando el motor web…');
       const session=await LocalAPI.cloudSession(round.id);

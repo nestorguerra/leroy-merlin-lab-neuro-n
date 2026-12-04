@@ -1,4 +1,9 @@
 {
   "version": 1,
-  "endpoints": []
+  "endpoints": [
+    {
+      "url": "https://leroy-neuro-n-colab.onrender.com",
+      "label": "Google Colab · GPU del taller"
+    }
+  ]
 }

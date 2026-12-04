@@ -34,9 +34,11 @@
   }
   const localWorkshop=()=>!connection.url || connection.mode==='mac';
   const desktopMac=()=>/mac/i.test(navigator.userAgentData?.platform || navigator.platform || '') && navigator.maxTouchPoints<2;
-  let view='home',currentDraft=null,toastTimer,focusLibrary=false;
+  let view='home',currentDraft=null,toastTimer,focusLibrary=false,macFileSuggested=false;
+  const macBase=()=>connection.mode==='mac'?connection.url:'http://127.0.0.1:8791';
   const Lab=window.Lab={state:{rounds:[],motor:{enabled:false,message:'Servicio TRIBE v2 sin conectar'}},selected:null,escape:esc,icon,go,refresh,renderPrepare,api,toast,connectMac,
     canConnectMac:()=>desktopMac() && localWorkshop() && !Lab.state.motor?.connected,
+    macFileURL:()=>macBase()+'/conectar/archivo',macFileSuggested:()=>macFileSuggested,
     openSettings:()=>Settings.open(),renderCase,openBuiltInResults,
     mediaBase:()=>join?(participantBase||location.origin):(localWorkshop()?location.origin:connection.url),
     getConnection:()=>({url:connection.url||'',server:!!connection.url,bridge:connection.mode==='mac',remote:!!connection.url&&connection.url!==location.origin}),
@@ -76,11 +78,15 @@
     await cache.delete(url);sessionStorage.removeItem(returnKey);return saved;
   }
   async function connectMac({analyze=false}={}){
-    const base=connection.mode==='mac'?connection.url:'http://127.0.0.1:8791';
+    const base=macBase();
     try{
       const r=await fetch(base+'/api/health',{credentials:'omit',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(6000)});
       const info=await r.json();if(!r.ok||info.app!=='neuro-n'||info.pairing!==true)throw Error();
-    }catch{throw Error('Abra el lanzador de Neuro N en este Mac, permita el acceso a la red local si el navegador lo solicita y vuelva a conectar.');}
+    }catch{
+      macFileSuggested=true;
+      const webKit=/AppleWebKit/.test(navigator.userAgent) && !/(?:Chrome|Chromium|Edg)\//.test(navigator.userAgent);
+      throw Error(webKit?'Este navegador no ha podido acceder directamente al motor. Puede usarlo por archivo y conservar esta prueba.':'No se ha podido contactar con el motor. Abra el lanzador de Neuro N en el Mac. Si ya está abierto, use el cálculo por archivo.');
+    }
     await rememberView(analyze);
     location.assign(base+'/conectar');
   }

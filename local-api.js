@@ -300,7 +300,7 @@
     }
     if (parts[1] === 'join' && post && parts.length <= 4) return participantRequest(parts[2], parts[3], payload);
     if (parts[1] === 'analysis' && parts.length === 3 && !post) {
-      if (parts[2].startsWith('cloud-session-')) fail('No se encuentra el análisis de la ronda.',404);
+      if (/^(cloud-session|signals|mesh)-/.test(parts[2])) fail('No se encuentra el análisis de la ronda.',404);
       const params = new URLSearchParams(path.split('?')[1] || '');
       const job = await transaction(['analyses'], 'readonly', tables => read(tables.analyses.get(parts[2])));
       if (!job) fail('No se encuentra el análisis de la ronda.', 404);
@@ -313,15 +313,24 @@
       if (job.sourceRunId) {
         const reference = job.results[0];
         if (!params.size) return demoView(job, reference);
-        const engine = await import('./cortical.js');
+        const engine = await import('./cortical.js?r=a3d0da15e200');
         const {manifest} = await engine.demo();
         if (manifest.runId !== job.sourceRunId) fail('El recurso publicado ha cambiado. Abra de nuevo el ejemplo para vincular sus mapas.', 409);
         return demoView(job, await engine.windowResult(params,reference,job.landmarks));
       }
-        if ([...params.keys()].some(k => k !== 'snapshot')) fail('Esta consulta requiere el motor en directo. Elija una vista incluida en el archivo de Colab.');
-        const position = params.get('snapshot') || '0';
-        if (!/^\d+$/.test(position) || Number(position) >= job.results.length) fail('La vista solicitada no está incluida en el resultado.');
-        return portableView(job, Number(position));
+      if ([...params.keys()].some(k => k !== 'snapshot')) {
+        if (!job.interactive) fail('Esta consulta requiere el motor en directo. Elija una vista incluida en el archivo importado.');
+        const engine=await import('./cortical.js?r=a3d0da15e200');
+        const [signal,surface]=await Promise.all([
+          transaction(['analyses'],'readonly',tables=>read(tables.analyses.get('signals-'+job.id))),
+          officialSurface(engine)
+        ]);
+        if (!signal) fail('Faltan las matrices de la ejecución. Importe de nuevo el resultado.');
+        return {...portableView(job),snapshot:null,result:engine.portableWindow(signal.series,surface,params,job.results[0],job.landmarks)};
+      }
+      const position = params.get('snapshot') || '0';
+      if (!/^\d+$/.test(position) || Number(position) >= job.results.length) fail('La vista solicitada no está incluida en el resultado.');
+      return portableView(job, Number(position));
     }
     if (parts[3] === 'analysis') fail('El permiso didáctico está confirmado. GitHub Pages necesita que conecte un motor GPU o importe el resultado de Colab para mostrar las predicciones.', 503);
     if (parts[1] !== 'rounds') fail('Esta operación requiere el servicio privado.', 404);
@@ -513,9 +522,18 @@
   }
 
   function portableView(job, index = 0) {
-    const origin=job.cloud ? 'Mapas del motor web.' : 'Mapas importados de Colab.';
+    const origin=job.cloud ? 'Mapas del motor web.' : 'Mapas importados por archivo.';
     return {id:job.id,roundId:job.roundId,status:'done',message:origin+' Ambas piezas coinciden por SHA-256.',pieces:{A:'completada',B:'completada'},
-      portable:true,snapshot:index,result:job.results[index],portableViews:job.results.map((r,i) => ({index:i,view:r.view,interval:r.interval,aligned:r.aligned,angle:r.angle}))};
+      portable:true,interactive:!!job.interactive,snapshot:index,result:job.results[index],portableViews:job.results.map((r,i) => ({index:i,view:r.view,interval:r.interval,aligned:r.aligned,angle:r.angle}))};
+  }
+
+  async function officialSurface(engine) {
+    const key='mesh-'+engine.surfaceSHA256;
+    const saved=await transaction(['analyses'],'readonly',tables=>read(tables.analyses.get(key)));
+    if (saved) return saved.bytes;
+    const bytes=await engine.surfaceBytes();
+    await transaction(['analyses'],'readwrite',tables=>read(tables.analyses.put({id:key,bytes})));
+    return bytes;
   }
 
   // The local round keeps its pieces, assignments and answers. The private worker
@@ -598,9 +616,26 @@
         bundle.views !== undefined && (!Array.isArray(bundle.views) || bundle.views.length > 24)) fail('Se necesita un archivo de resultados TRIBE válido de Neuro N.');
     const input = await analysisInputs(roundId);
     const jobs = [bundle.job, ...(bundle.views || [])], sourceId = bundle.job.id;
-    const verified = {id:sourceId,roundId,results:jobs.map(job => verifiedResult(job,sourceId,input))};
+    const verified = {id:sourceId,roundId,landmarks:input.landmarks,results:jobs.map(job => verifiedResult(job,sourceId,input))};
+    let signals;
+    if (bundle.signals !== undefined) {
+      const engine=await import('./cortical.js?r=a3d0da15e200');
+      const imported=await engine.importSignals(bundle.signals,verified.results[0],input);
+      signals=imported.series;
+      for (const result of verified.results) {
+        for (const [k,blocks] of Object.entries(imported.blocks)) result.metadata.inputs[k].blocks=blocks;
+      }
+      // The reference PNGs remain usable during a temporary mesh download failure.
+      // Subsequent interactive queries can fetch the same pinned surface.
+      await officialSurface(engine).catch(()=>{});
+    }
     return transaction(['rounds','analyses'], 'readwrite', async tables => {
       const round = await roundById(tables, roundId);
+      const prior=await read(tables.analyses.get(sourceId));
+      if (prior && prior.roundId!==roundId) fail('La ejecución ya corresponde a otra ronda.',409);
+      verified.interactive=!!signals || !!prior?.interactive;
+      verified.cloud=!!prior?.cloud;
+      if (signals) await read(tables.analyses.put({id:'signals-'+sourceId,series:signals}));
       if (cloudEndpoint) {
         const key='cloud-session-'+roundId;
         const session=await read(tables.analyses.get(key));
@@ -624,7 +659,7 @@
   async function attachDemo(roundId) {
     const input=await analysisInputs(roundId);
     if (input.pieces.A.type !== 'text' || input.pieces.B.type !== 'text') throw demoMismatch();
-    const engine=await import('./cortical.js'), {bundle}=await engine.demo();
+    const engine=await import('./cortical.js?r=a3d0da15e200'), {bundle}=await engine.demo();
     const original=bundle.job, metadata=original.result.metadata;
     if (['A','B'].some(k=>input.sha256[k] !== metadata.inputs[k].sha256 || input.pieces[k].type !== metadata.inputs[k].type)) throw demoMismatch();
     // Keep the original run and its round intact. The local record associates this

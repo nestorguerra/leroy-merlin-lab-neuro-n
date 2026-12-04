@@ -1,18 +1,22 @@
-/* Visor local de la ejecución publicada. No ejecuta inferencia.
+/* Visor local de las predicciones TRIBE v2. No ejecuta inferencia.
    Los 20.484 valores conservan el orden fsaverage5 de Nilearn y sus unidades. */
 const base = new URL('./assets/', import.meta.url);
 const K = ['A','B'];
 const V = 20484, H = 10242, F = 20480;
-let opening, loading, lastProjection;
+export const surfaceSHA256 = 'fb68999fcac80cd741ba25b900d4d325953382396aa6425b905f0f4cff31cd72';
+let opening, loading, surfaceDownload, cachedMesh, lastProjection;
+
+async function digest(bytes) {
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+  return Array.from(hash,b=>b.toString(16).padStart(2,'0')).join('');
+}
 
 async function download(name, expected) {
   const response = await fetch(new URL(name, base), {credentials:'omit'});
   if (!response.ok) throw Error('No se pudo abrir el recurso cortical. Vuelva a cargar la página.');
   const bytes = await response.arrayBuffer();
   if (expected) {
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
-    const hex = Array.from(hash,b=>b.toString(16).padStart(2,'0')).join('');
-    if (hex !== expected) throw Error('Los archivos corticales pertenecen a distintas publicaciones. Actualice la página.');
+    if (await digest(bytes) !== expected) throw Error('Los archivos corticales pertenecen a distintas publicaciones. Actualice la página.');
   }
   return bytes;
 }
@@ -33,13 +37,9 @@ export function demo() {
 async function assets() {
   if (!loading) loading = (async()=>{
     const {manifest} = await demo();
-    const [signals,surface] = await Promise.all(['cortical-senales.bin','cortical-superficie.bin'].map(async name=>{
-      const descriptor = manifest.files[name], bytes = await download(name,descriptor.sha256);
-      if (bytes.byteLength !== descriptor.bytes) throw Error('La descarga cortical está incompleta.');
-      return bytes;
-    }));
+    const [signals,surface] = await Promise.all([download('cortical-senales.bin',manifest.files['cortical-senales.bin'].sha256),surfaceBytes()]);
     let pos = 0;
-    const series = {}, mesh = [];
+    const series = {};
     for (const k of K) {
       const n = manifest.rows[k];
       const times = new Float64Array(signals,pos,n); pos += 8*n;
@@ -48,16 +48,29 @@ async function assets() {
       series[k] = {times,durations,matrix};
     }
     if (pos !== signals.byteLength) throw Error('La matriz no coincide con los segmentos disponibles.');
-    pos = 0;
-    for (let i=0;i<2;i++) {
-      const xyz = new Float32Array(surface,pos,H*3); pos+=4*H*3;
-      const faces = new Uint16Array(surface,pos,F*3); pos+=2*F*3;
-      mesh.push({xyz,faces});
-    }
-    if (pos !== surface.byteLength) throw Error('Los triángulos no corresponden a la superficie declarada.');
-    return {series,mesh};
+    return {series,mesh:meshFrom(surface)};
   })().catch(error=>{loading=null;throw error;});
   return loading;
+}
+
+// Independent of the example signals: every run uses these same vertex indices.
+export function surfaceBytes() {
+  if (!surfaceDownload) surfaceDownload=download('cortical-superficie.bin',surfaceSHA256).catch(error=>{surfaceDownload=null;throw error;});
+  return surfaceDownload;
+}
+
+function meshFrom(bytes) {
+  if (cachedMesh) return cachedMesh;
+  if (bytes.byteLength !== 2*(H*3*4+F*3*2)) throw Error('La malla de fsaverage5 está incompleta.');
+  const mesh=[];
+  let pos=0;
+  for (let i=0;i<2;i++) {
+    const xyz=new Float32Array(bytes,pos,H*3);pos+=4*H*3;
+    const faces=new Uint16Array(bytes,pos,F*3);pos+=2*F*3;
+    mesh.push({xyz,faces});
+  }
+  cachedMesh=mesh;
+  return mesh;
 }
 
 const precision = time => Math.round(time*10000)/10000;
@@ -78,11 +91,14 @@ function selections(series, metadata, params, marks) {
       if (!Number.isFinite(offsets[k]) || offsets[k]<0 || offsets[k]>600) throw Error('Indique cuándo aparece el requisito en ambas piezas.');
     }
     intervals[k]=Array.from(series[k].times,(t,i)=>({
-      i, start:precision(t-offsets[k]), end:precision(Math.min(t+series[k].durations[i],metadata.inputs[k].duration)-offsets[k])
+      i, start:t-offsets[k], end:Math.min(t+series[k].durations[i],metadata.inputs[k].duration)-offsets[k]
     })).filter(r=>r.end>r.start);
   }
-  const lookup = new Map(intervals.B.map(row=>[row.start+'/'+row.end,row]));
-  const common = intervals.A.flatMap(a=>{const b=lookup.get(a.start+'/'+a.end);return b?[{start:a.start,end:a.end,A:a.i,B:b.i}]:[];});
+  const ticks = row => precision(row.start)+'/'+precision(row.end);
+  const lookup = new Map(intervals.B.map(row=>[ticks(row),row]));
+  const common = metadata.inputs.A.type===metadata.inputs.B.type ? intervals.A.flatMap(a=>{
+    const b=lookup.get(ticks(a));return b?[{start:precision(a.start),end:precision(a.end),A:a.i,B:b.i}]:[];
+  }) : [];
   const all=intervals.A.concat(intervals.B);
   const extent=[Math.min(...all.map(x=>x.start)),Math.max(...all.map(x=>x.end))];
   const start=Math.max(extent[0],number(params,'start',common[0]?.start??extent[0]));
@@ -206,8 +222,8 @@ function figure(values,limit,key,geometries,sel) {
   return canvas.toDataURL('image/png');
 }
 
-export async function windowResult(params,reference,marks) {
-  const {series,mesh}=await assets(), metadata=reference.metadata;
+function renderWindow(series,mesh,params,reference,marks) {
+  const metadata=reference.metadata;
   const sel=selections(series,metadata,params,marks), c=compare(series,metadata,sel);
   const geo=geometry(mesh,sel.view,sel.angle), maps={},excerpts={};
   for(const k of [...K,'difference']) maps[k]=figure(c.signals[k],c.scales[k==='difference'?'difference':'signal'],k,geo,sel);
@@ -219,6 +235,86 @@ export async function windowResult(params,reference,marks) {
     matched:sel.selected.length,available:sel.common.length,comparable:!!sel.selected.length,scales:c.scales,numeric:c.numeric,
     distance:c.distance,excluded:c.excluded,excerpts,maps,
     summary:(sel.selected.length?sel.selected.length+' segmentos emparejados. Un valor positivo de B − A indica una predicción mayor en B.':
+      metadata.inputs.A.type!==metadata.inputs.B.type ? 'Las piezas tienen distinta modalidad. Se presentan predicciones individuales.' :
       'La ventana carece de segmentos completos con la misma cobertura. Se presentan las predicciones individuales disponibles.')+' '+(metadata.scope||''),
     metadata:{...metadata,visualization:'Proyección local de las superficies infladas de fsaverage5 (Nilearn), con escala lineal e interpolación por vértice.'}};
+}
+
+export async function windowResult(params,reference,marks) {
+  const {series,mesh}=await assets();
+  return renderWindow(series,mesh,params,reference,marks);
+}
+
+export function portableWindow(series,surface,params,reference,marks) {
+  return renderWindow(series,meshFrom(surface),params,reference,marks);
+}
+
+function readBase64(encoded,expected) {
+  if (typeof encoded!=='string' || encoded.length!==4*Math.ceil(expected/3)) throw Error('La matriz cortical tiene un tamaño incorrecto.');
+  let bytes;
+  try {
+    if (typeof Uint8Array.fromBase64==='function') bytes=Uint8Array.fromBase64(encoded);
+    else {
+      const raw=atob(encoded);
+      bytes=new Uint8Array(raw.length);
+      for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i);
+    }
+  } catch {throw Error('La matriz cortical contiene datos binarios ilegibles.');}
+  if(bytes.byteLength!==expected)throw Error('La matriz cortical está incompleta.');
+  return bytes.buffer;
+}
+
+function readBlocks(source,text,duration) {
+  if(source===undefined)return;
+  const paragraphs=text?.trim().split(/\n\s*\n/).filter(Boolean);
+  if(!paragraphs || !Array.isArray(source) || source.length>paragraphs.length) throw Error('Los hitos de locución no corresponden a la pieza.');
+  let priorEnd=0, priorIndex=-1;
+  return source.map(row=>{
+    if(!Number.isInteger(row?.index) || row.index<=priorIndex || row.index>=paragraphs.length ||
+       !Number.isFinite(row.start) || !Number.isFinite(row.end) || row.start<priorEnd-0.001 || row.start<0 ||
+       row.end<=row.start || row.end>duration+0.001) throw Error('La temporización de la locución no es válida.');
+    priorEnd=row.end;priorIndex=row.index;
+    return {start:row.start,end:row.end,text:paragraphs[row.index].trim()};
+  });
+}
+
+function checkReference(series,reference) {
+  const close=(a,b)=>a===b || (Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<=1e-7+1e-5*Math.abs(b));
+  const params=new URLSearchParams({align:reference.aligned,start:reference.interval[0],end:reference.interval[1]});
+  const sel=selections(series,reference.metadata,params,reference.offsets);
+  const c=compare(series,reference.metadata,sel);
+  if (sel.selected.length!==reference.matched || sel.common.length!==reference.available ||
+      !['signal','difference'].every(k=>close(c.scales[k],reference.scales[k])) ||
+      ![...K,'difference'].every(k=>close(c.numeric[k],reference.numeric[k])) ||
+      !c.distance.every((point,i)=>close(point.time,reference.distance[i]?.time) && close(point.value,reference.distance[i]?.value))) {
+    throw Error('Las matrices corticales no reproducen los valores de la ficha original.');
+  }
+}
+
+// The encoded layout uses the same little-endian arrays as the model adapter
+// and the published demonstration. No vertices are inferred or resampled here.
+export async function importSignals(source,reference,input) {
+  const meta=reference.metadata;
+  if (source?.format!=='neuro-n.senales-corticales' || source.version!==1 || source.runId!==meta.runId ||
+      source.mesh!=='fsaverage5' || source.vertices!==V) throw Error('La señal cortical pertenece a otra ejecución o superficie.');
+  const series={}, blocks={};
+  for (const k of K) {
+    const piece=source.pieces?.[k], official=meta.inputs[k], length=official.duration;
+    // Container timestamps may leave a partial 31st bin at the 30 s boundary.
+    const text=official.type==='text', rows=piece?.rows, limit=text?120:31;
+    if (!Number.isInteger(rows) || rows<1 || rows>limit || !Number.isFinite(length) || length<=0 || length>(text?600:30.05) ||
+        piece.inputSHA256!==input.sha256[k] || !/^[a-f0-9]{64}$/.test(piece.sha256)) throw Error('La señal de la pieza '+k+' no corresponde a esta ronda.');
+    const buffer=readBase64(piece.data,rows*(16+4*V));
+    if (await digest(buffer)!==piece.sha256) throw Error('La huella SHA-256 de la señal '+k+' no coincide.');
+    const times=new Float64Array(buffer,0,rows),durations=new Float64Array(buffer,8*rows,rows);
+    const matrix=new Float32Array(buffer,16*rows,rows*V);
+    if (!times.every((t,i)=>Number.isFinite(t) && t>=-0.0001 && t<length-0.0001 && (!i||t-times[i-1]>=0.999)) ||
+        !durations.every(dt=>Number.isFinite(dt)&&Math.abs(dt-1)<=0.000101) || !matrix.every(Number.isFinite)) {
+      throw Error('La matriz cortical contiene tiempos, duraciones o vértices inválidos.');
+    }
+    series[k]={times,durations,matrix};
+    if(piece.blocks!==undefined)blocks[k]=readBlocks(piece.blocks,input.pieces[k].text,length);
+  }
+  checkReference(series,reference);
+  return {series,blocks};
 }

@@ -190,7 +190,7 @@
       '<section class="ns-section ns-motor"><h3>Analizar mis piezas con TRIBE v2</h3>'+
       '<p class="ns-engine-state" data-engine></p><p class="ns-hint" data-engine-help></p><div class="ns-actions">'+
       '<button class="ns-primary" data-mac hidden>Conectar el motor de este Mac</button><button class="ns-primary" data-pieces>Preparar la prueba</button></div>'+
-      '<p class="ns-status" data-mac-status role="status"></p>'+
+      '<p class="ns-status" data-mac-status role="status"></p><button class="ns-secondary" data-mac-file hidden>Usar el Mac por archivo</button>'+
       '<details class="ns-other"><summary>Configurar otro servidor</summary><p class="ns-hint">Introduzca los datos que le facilite quien administra ese servicio.</p>'+
       '<label>URL del servicio privado<input type="url" data-url placeholder="https://…" autocomplete="off"></label>'+
       '<label>Clave de autor del servicio<input type="password" data-token autocomplete="off"></label>'+
@@ -248,6 +248,7 @@
       if (document.activeElement!==find('[data-url]')) find('[data-url]').value=s.bridge?'':s.url||'';
       const canConnectMac=typeof Lab.canConnectMac==='function' ? Lab.canConnectMac() : desktopMac && typeof Lab.connectMac==='function' && !s.server;
       find('[data-mac]').hidden=!canConnectMac;
+      find('[data-mac-file]').hidden=!(canConnectMac && Lab.macFileSuggested?.());
       find('[data-engine]').textContent = enabled ? (s.bridge?'Motor de este Mac conectado':'Motor conectado') : s.bridge&&!engine?.connected ? 'Motor de este Mac desconectado' : s.server ? 'Servidor conectado · Motor pendiente' : 'Modo navegador';
       const cloudReady=!enabled && (!s.server || s.bridge) && cloudStatus?.enabled;
       if(cloudReady)find('[data-engine]').textContent='Motor web TRIBE v2 disponible';
@@ -277,11 +278,20 @@
       if(!Lab.selected){Lab.renderPrepare();return;}
       Lab.go('results',Lab.selected);
     };
+    find('[data-mac-file]').onclick=()=>{
+      dlg.close();
+      if(Lab.selected && !document.getElementById('caseForm')){
+        Lab.go('results',Lab.selected);
+        requestAnimationFrame(()=>{const box=document.querySelector('[data-id="mac-files"]');if(box){box.open=true;box.scrollIntoView({block:'start'});}});
+      }else if(!document.getElementById('authorForm') && !document.getElementById('caseForm'))Lab.renderPrepare();
+      else document.querySelector('#authorForm, #caseForm')?.querySelector('input,textarea')?.focus({preventScroll:true});
+      if(!Lab.selected || document.getElementById('caseForm'))Lab.toast('Prepare y guarde las dos piezas. En «Comparar», abra «Usar el Mac por archivo».');
+    };
     find('[data-mac]').onclick=async e=>{
       const b=e.currentTarget, status=find('[data-mac-status]');
       b.disabled=true;status.textContent='Buscando el motor en este Mac…';
       try { await Lab.connectMac(); }
-      catch(err){status.textContent=err.message || 'Abra el lanzador de Neuro N en su Mac y vuelva a conectar.';}
+      catch(err){status.textContent=err.message || 'Abra el lanzador de Neuro N en su Mac y vuelva a conectar.';find('[data-mac-file]').hidden=!Lab.macFileSuggested?.();}
       finally {b.disabled=false;}
     };
     async function connect(local){

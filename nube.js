@@ -61,7 +61,11 @@
       if (info.protocol !== protocol || info.model !== 'facebook/tribev2' || typeof info.enabled !== 'boolean') {
         throw new Error('El servicio no ha confirmado el protocolo TRIBE v2 del taller.');
       }
-      if (!info.enabled) throw new Error(info.message || 'El motor web espera una GPU.');
+      if (!info.enabled) {
+        const error=new Error(info.message || 'El motor web espera una GPU.');
+        error.colabOffline=info.engine==='colab';
+        throw error;
+      }
       return {...service, ...{profile:info.profile,limits:info.limits || {},modalities:info.modalities || ['text','audio','video']}};
     });
     probes.set(service.url,{until:Date.now()+20000,promise});
@@ -81,7 +85,7 @@
       }));
       return {enabled:true,service};
     } catch (failure) {
-      return {enabled:false,message:candidates.map((c,i) => c.label+' · '+failure.errors[i].message).join(' · ')};
+      return {enabled:false,colabOffline:failure.errors.some(error=>error.colabOffline),message:candidates.map((c,i) => c.label+' · '+failure.errors[i].message).join(' · ')};
     }
   }
 
@@ -260,6 +264,13 @@
       if (!state.enabled) {
         message(state.message);
         button('Volver a comprobar',()=>inspect(true));
+        if(state.colabOffline){
+          const link=document.createElement('a');
+          link.href='https://colab.research.google.com/github/nestorguerra/leroy-merlin-lab-neuro-n/blob/main/lab_colab_sesion.ipynb';
+          link.target='_blank';link.rel='noopener noreferrer';
+          link.textContent='Abrir cuaderno del docente';
+          actions.append(link);
+        }
         return;
       }
       const service=state.service, host=new URL(service.url).host;

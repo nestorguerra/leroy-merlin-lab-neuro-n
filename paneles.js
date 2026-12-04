@@ -386,27 +386,30 @@ window.Panels = (() => {
   }
   function bindColab(r, receive) {
     handle("colab-export",async()=>{const out=await LocalAPI.exportAnalysisInput(r.id); saveFile("piezas-colab-"+artifactName(r.id)+".json",JSON.stringify(out),"application/json");message(id("colab-feedback"),"Piezas descargadas. Cargue este archivo cuando se lo pida el cuaderno.");});
+    handle("mac-export",async()=>{const out=await LocalAPI.exportAnalysisInput(r.id);saveFile("piezas-mac-"+artifactName(r.id)+".json",JSON.stringify(out),"application/json");message(id("mac-file-feedback"),"Piezas descargadas. Abra el motor local y seleccione este archivo.");});
+    handle("mac-import",()=>id("colab-file").click());
     handle("colab-import",()=>id("colab-file").click());
     id("colab-file")?.addEventListener("change",async e=>{
       const file=e.target.files[0]; if(!file)return;
       const submit=id("colab-import");submit.disabled=true;
       try{if(file.size>100*1024*1024)throw new Error("El archivo supera el límite de 100 MiB.");message(id("colab-feedback"),"Comprobando las piezas y los mapas…");const out=await LocalAPI.importAnalysis(r.id,JSON.parse(await file.text()));await Lab.refresh();await receive(out);}
-      catch(error){message(id("colab-feedback"),errorMessage(error),true);}finally{e.target.value="";if(submit.isConnected)submit.disabled=false;}
+      catch(error){message(id("colab-feedback"),errorMessage(error),true);message(id("mac-file-feedback"),errorMessage(error),true);}finally{e.target.value="";if(submit.isConnected)submit.disabled=false;}
     });
   }
   function viewer(r,j) {
     if(j?.status!=="done" || !j.result)return "";
     const res=j.result, start=res.interval?.[0]??0,end=res.interval?.[1]??1;
-    if(j.portable){
-      const views=Array.isArray(j.portableViews)?j.portableViews:[];
-      if(views.length<2)return "";
+    let savedViews="";
+    const views=Array.isArray(j.portableViews)?j.portableViews:[];
+    if(j.portable && views.length>1){
       const names={lateral:"Lateral",medial:"Medial",dorsal:"Superior",ventral:"Inferior"};
-      return '<div class="pn-box"><form class="pn-viewform" data-id="snapshot"><label>Vistas guardadas en la ejecución<select name="snapshot">'+views.map((v,i)=>'<option value="'+esc(Number.isInteger(v.index)?v.index:i)+'"'+((j.snapshot??0)===(v.index??i)?" selected":"")+'>'+esc((names[v.view]||v.view||"Mapa")+" · "+nfmt(v.interval?.[0])+"–"+nfmt(v.interval?.[1])+" s · "+(v.aligned==="landmark"?"al requisito":"al inicio")+(v.angle?" · giro "+v.angle+"°":""))+'</option>').join("")+'</select></label><button type="submit" class="pn-button">Abrir vista</button></form></div>';
+      savedViews='<div class="pn-box"><form class="pn-viewform" data-id="snapshot"><label>Vistas guardadas en la ejecución<select name="snapshot">'+views.map((v,i)=>'<option value="'+esc(Number.isInteger(v.index)?v.index:i)+'"'+((j.snapshot??0)===(v.index??i)?" selected":"")+'>'+esc((names[v.view]||v.view||"Mapa")+" · "+nfmt(v.interval?.[0])+"–"+nfmt(v.interval?.[1])+" s · "+(v.aligned==="landmark"?"al requisito":"al inicio")+(v.angle?" · giro "+v.angle+"°":""))+'</option>').join("")+'</select></label><button type="submit" class="pn-button">Abrir vista</button></form></div>';
     }
+    if(j.portable && !j.interactive)return savedViews;
     const landmarkValue=v=>r.landmarks?.[v]??(res.aligned==="landmark"?res.offsets?.[v]:builtInJob(j)?res.metadata.inputs[v].blocks?.find(x=>x.text.split("\n")[0]==="Requisito")?.start:"");
     const span=res.extent||[start,end];
     const slider=span.every(num)&&span[1]>span[0]?'<label class="pn-scrub">Desplazar el tramo<span data-tramo>'+nfmt(start)+'–'+nfmt(end)+' s</span><input aria-label="Desplazar el tramo de comparación" type="range" min="'+esc(span[0])+'" max="'+esc(Math.max(span[0],span[1]-(end-start)))+'" value="'+esc(start)+'" step="1" data-scrub></label>':"";
-    return '<details class="pn-box"><summary>Explorar otros tramos y vistas</summary><form data-id="viewform" class="pn-viewform">'+slider+
+    return savedViews+'<details class="pn-box"><summary>Explorar otros tramos y vistas</summary><form data-id="viewform" class="pn-viewform">'+slider+
       '<label>Desde (s)<input name="start" type="number" step="any" value="'+esc(start)+'" required></label><label>Hasta (s)<input name="end" type="number" step="any" value="'+esc(end)+'" required></label>'+
       '<label>Giro (°)<input name="angle" type="number" step="1" min="-180" max="180" value="'+esc(res.angle||0)+'"></label>'+
       '<label>Hito A (s)<input name="a" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(landmarkValue("A")??"")+'"></label><label>Hito B (s)<input name="b" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(landmarkValue("B")??"")+'"></label>'+
@@ -457,9 +460,11 @@ window.Panels = (() => {
       const cloudSlot=local() && needsEngine && window.NeuroCloud ? '<div data-id="cloud"></div>' : '';
       const engineButton=needsEngine && Lab.state.motor?.enabled ? button("analyze",Lab.getConnection().bridge?"Calcular en este Mac":"Calcular con TRIBE v2",true) :
         needsEngine && Lab.canConnectMac?.() ? button("pair","Conectar este Mac y calcular") : '';
+      const macFiles=local() && Lab.canConnectMac?.() && needsEngine ?
+        '<details class="pn-box" data-id="mac-files" '+(Lab.macFileSuggested?.()?'open':'')+'><summary>Usar el Mac por archivo</summary><p>Abra el lanzador del taller en este Mac. Descargue sus dos piezas y abra el motor local en otra pestaña. Seleccione allí el archivo y calcule los mapas. Al volver, impórtelos en esta misma ronda.</p><div class="pn-actions">'+button("mac-export","Descargar mis piezas")+'<a class="pn-button" href="'+esc(Lab.macFileURL())+'" target="_blank" rel="noopener noreferrer">Abrir el motor local</a>'+button("mac-import","Importar mis mapas")+'</div><p data-id="mac-file-feedback" role="status"></p></details>':'';
       const engineActions=(engineButton||cloudSlot)?'<section class="pn-box"><h2>Calcular los mapas de esta prueba</h2>'+cloudSlot+'<div class="pn-actions">'+engineButton+'</div><p data-id="engine-feedback" role="status"></p></section>':'';
       const colab=colabTools();
-      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+engineActions+(needsEngine?colab:'')+(hasMaps?review+decisionBox+exportButtons:decisionBox+exportButtons+review)+(hasMaps?'':viewer(r,j))+(needsEngine?'':colab)+material(r,j)+blindReview(r)+
+      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+engineActions+macFiles+(needsEngine?colab:'')+(hasMaps?review+decisionBox+exportButtons:decisionBox+exportButtons+review)+(hasMaps?'':viewer(r,j))+(needsEngine?'':colab)+material(r,j)+blindReview(r)+
         '<div class="pn-actions">'+button("testing","Ver prueba con parejas")+button("correction","Corregir una escena")+
         (window.Settings?.improveReport?button("ai","Redactar interpretación con IA"):"")+'</div>'+feedback;
       if(hasMaps){
@@ -472,7 +477,7 @@ window.Panels = (() => {
       handle("testing",()=>navigate(r,testing));
       handle("correction",()=>navigate(r,correct));
       handle("analyze",async()=>{try{j=await Lab.api(roundUrl(r)+"/analysis",{});jobId=j.id;jobs.set(r.id,j);await update(r,results);}catch(error){message(id("engine-feedback"),errorMessage(error),true);}});
-      handle("pair",async()=>{try{message(id("engine-feedback"),"Buscando el motor en este Mac…");await Lab.connectMac({analyze:true});}catch(error){message(id("engine-feedback"),errorMessage(error),true);}});
+      handle("pair",async()=>{try{message(id("engine-feedback"),"Buscando el motor en este Mac…");await Lab.connectMac({analyze:true});}catch(error){message(id("engine-feedback"),errorMessage(error),true);const box=id("mac-files");if(box && Lab.macFileSuggested?.())box.open=true;}});
       handle("ai",async()=>{
         if(window.Settings?.ready && !Settings.ready()){Settings.open();return;}
         const filter=c=>({assigned:c.assigned,valid:c.valid,correct:c.correct,medianDecisionMs:c.medianDecisionMs});

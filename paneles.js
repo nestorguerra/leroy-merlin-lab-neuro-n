@@ -175,6 +175,7 @@ window.Panels = (() => {
     await Lab.refresh(); return navigate(live(r),next);
   }
   function testing(r) {
+    if(r.analysisOnly){Lab.renderCase(r);return;}
     const u = new URL(Lab.joinURL(r.joinCode),location.href);
     const isOpen = r.status==="open", isClosed = r.status==="closed";
     const intro = isOpen ? "La ronda está abierta. Entregue una invitación a cada pareja." : isClosed ? "La recogida de respuestas ha terminado." : "Al abrir la ronda quedarán fijados las piezas, el caso y el criterio de corrección.";
@@ -209,8 +210,13 @@ window.Panels = (() => {
       '<dl class="pn-values"><dt>Parejas asignadas</dt><dd>'+c.assigned+'</dd><dt>Respuestas completas</dt><dd>'+c.valid+'</dd><dt>'+ (r.status==="closed"?"Sin completar al cierre":"Por completar") +'</dt><dd>'+c.incomplete+'</dd><dt>Con interrupciones</dt><dd>'+c.interrupted+'</dd><dt>Mediana de decisión</dt><dd>'+(c.medianDecisionMs==null?"Pendiente":nfmt(c.medianDecisionMs/1000,1)+" s")+'</dd></dl>'+
       '<small>Tiempo calculado con '+c.timed+' respuesta'+(c.timed===1?"":"s")+' completa'+(c.timed===1?"":"s")+' sin interrupciones.</small></div>';
   }
-  function decision(r) {
+  function decision(r,j) {
     const A=counts(r,"A"), B=counts(r,"B");
+    if(!A.valid && !B.valid && j?.result?.comparable) {
+      const t=j.result.interval,offs=j.result.offsets||{A:0,B:0};
+      if(acoustic(j.result)) return "Escuche A entre "+nfmt(t[0]+offs.A)+" y "+nfmt(t[1]+offs.A)+" s y B entre "+nfmt(t[0]+offs.B)+" y "+nfmt(t[1]+offs.B)+" s. Pruebe con parejas si el cambio de orden ayuda a tomar la decisión.";
+      return "Revise el contenido de ambas piezas durante el tramo seleccionado y pruebe con parejas la instrucción que cambia.";
+    }
     if (!A.valid || !B.valid) return "Recoger al menos una decisión completa por versión antes de elegir qué escena revisar.";
     const pa=A.correct/A.valid,pb=B.correct/B.valid;
     if(pa===pb) return "El porcentaje de aciertos coincide en esta ronda. Revise las justificaciones antes de decidir qué escena editar.";
@@ -223,7 +229,54 @@ window.Panels = (() => {
       rows.map((x,i)=>'<tr><th scope="row">'+(i+1)+'</th><td>'+esc(x.variant)+'</td><td>'+(Number.isInteger(x.choice)?'<strong>'+esc(r.options[x.choice])+'</strong>':'Elección pendiente')+
         (x.reason?'<p>'+esc(x.reason)+'</p>':'<p>Motivo pendiente</p>')+(x.label?'<small>'+esc(x.label)+'</small>':'')+'</td><td>'+[x.exposureMs,x.decisionMs,x.reasonMs].map(t=>num(t)?nfmt(t/1000,1)+" s":"—").join(" / ")+(x.interrupted?"<small>Interrupción registrada</small>":"")+'</td></tr>').join("")+'</tbody></table></div>';
   }
-  function figures(res, job) {
+  // Manifest of the teaching example. Round fields and speech artifacts are checked independently.
+  const demo = Object.freeze({
+    job:"9fa76ea2551d13f5a518f60848457e7a",
+    A:{text:"570e0d2ea8bbd41a1b7a936a5ddfe1d390d860e2d770367f735ee6aed79af8c3",wav:"fe0e73fef4d9667114fbb870b3d21ff0479930601b5fee388df7ba26327b9750",url:"./assets/demo-toma-A.wav"},
+    B:{text:"4ca6ab52e2f7282aa62b63ac4189230096396689b1137f8ede877cc09895e840",wav:"b86c816b16b097576025df17d0c5a84eb015a03d092c98c094c604e40e752544",url:"./assets/demo-toma-B.wav"}
+  });
+  const sha256 = async data=>Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",data)), b=>b.toString(16).padStart(2,"0")).join("");
+  const demoAudio = new Map(), pendingAudio = new Map();
+  function builtInJob(j) {
+    const m=j?.result?.metadata;
+    return (j?.sourceRunId||j?.id)===demo.job && m?.runId===demo.job && ["A","B"].every(v=>m.inputs?.[v]?.type==="text" && m.inputs[v].sha256===demo[v].text && m.inputs[v].audioSHA256===demo[v].wav);
+  }
+  async function loadDemoAudio(r,j) {
+    if(!builtInJob(j) || !crypto.subtle || demoAudio.has(r.id))return;
+    if(pendingAudio.has(r.id))return pendingAudio.get(r.id);
+    const task=(async()=>{
+      const pairs=await Promise.all(["A","B"].map(async v=>{
+        if(r[v]?.type!=="text" || await sha256(new TextEncoder().encode(r[v].text))!==demo[v].text) throw new Error("La pieza de la ronda no coincide con la locución.");
+        const resp=await fetch(demo[v].url,{credentials:"omit",redirect:"error",referrerPolicy:"no-referrer"});
+        if(!resp.ok)throw new Error("No se pudo recuperar el audio de referencia.");
+        const wav=await resp.arrayBuffer();
+        if(await sha256(wav)!==demo[v].wav)throw new Error("La huella de la locución no coincide con la ejecución.");
+        const src=await new Promise((ok,no)=>{const reader=new FileReader();reader.onload=()=>ok(reader.result);reader.onerror=()=>no(Error("No se pudo leer la locución."));reader.readAsDataURL(new Blob([wav],{type:"audio/wav"}));});
+        return [v,src];
+      }));demoAudio.set(r.id,Object.fromEntries(pairs));
+    })().finally(()=>pendingAudio.delete(r.id));
+    pendingAudio.set(r.id,task);return task;
+  }
+  function acoustic(res) {
+    const meta=res?.metadata, both=["A","B"].every(v=>Array.isArray(meta?.inputs?.[v]?.modalities)&&meta.inputs[v].modalities.some(x=>x==="solo canal acústico"));
+    return both || meta?.profile==="acoustic";
+  }
+  function demoPlayers(r,j) {
+    const src=demoAudio.get(r.id),res=j?.result;
+    if(!builtInJob(j)||!src)return "";
+    return '<div class="pn-audiobox"><h3>Escuchar las dos locuciones</h3><div class="pn-pair">'+["A","B"].map(v=>{const start=res.interval[0]+(res.offsets?.[v]||0);
+      return '<div><strong>Versión '+v+'</strong><audio aria-label="Locución de referencia, versión '+v+'" controls preload="metadata" src="'+src[v]+'#t='+Math.max(0,start)+'"></audio></div>';
+    }).join("")+'</div></div>';
+  }
+  function technicalSummary(res, j) {
+    const m=res.metadata||{}, inputs=m.inputs||{};
+    const field=(k,v)=>v===undefined||v===null||v==="" ? "" : '<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>';
+    return '<details><summary>Ficha de la ejecución</summary><dl class="pn-values">'+
+      field("Ejecución",j.sourceRunId||j.id)+field("Modelo y licencia",[m.model,m.license].filter(Boolean).join(" · "))+field("Revisión del código",m.code)+field("Revisión de los pesos",m.weights)+field("Superficie cortical",[m.mesh,num(m.vertices)?nfmt(m.vertices,0)+" vértices":"",num(m.nominalHz)?nfmt(m.nominalHz)+" Hz":""].filter(Boolean).join(" · "))+field("Cómputo",m.device)+field("Voz de referencia",m.voice)+field("Alineación",res.aligned==="landmark"?"Al requisito":"Al inicio")+field("Convención temporal",m.lag)+
+      ["A","B"].map(v=>{const inp=inputs[v]||{};return field("Pieza "+v,[inp.type,num(inp.duration)?nfmt(inp.duration,2)+" s":"",Array.isArray(inp.modalities)?inp.modalities.join(", "):""].filter(Boolean).join(" · "));}).join("")+
+      '</dl><details><summary>Metadatos completos</summary><pre>'+esc(JSON.stringify(m,null,2))+'</pre></details></details>';
+  }
+  function figures(res, job, r) {
     const cols=["A","B","difference"];
     function figure(k) {
       const src=res.maps?.[k];
@@ -231,13 +284,14 @@ window.Panels = (() => {
       if (!recognized) return "";
       const maximum=k==="difference"?res.scales?.difference:res.scales?.signal;
       const name=k==="difference"?"B − A":"Versión "+k;
-      return '<figure><a href="'+src+'" download="mapa-'+esc(k)+'-'+artifactName(job.id)+'.png" title="Descargar mapa con su escala"><img src="'+src+'" alt="Predicción cortical para '+name+', ambos hemisferios"></a><figcaption><strong>'+name+'</strong><br>Escala de −'+nfmt(maximum,4)+' a +'+nfmt(maximum,4)+' · Media '+nfmt(res.numeric?.[k],4)+'<br>'+nfmt(res.interval?.[0])+'–'+nfmt(res.interval?.[1])+' s · unidades relativas del modelo</figcaption></figure>';
+      return '<figure><a href="'+src+'" download="mapa-'+esc(k)+'-'+artifactName(job.sourceRunId || job.id)+'.png" title="Descargar mapa con su escala"><img src="'+src+'" alt="Predicción cortical para '+name+', ambos hemisferios"></a><figcaption><strong>'+name+'</strong><br>Escala de −'+nfmt(maximum,4)+' a +'+nfmt(maximum,4)+' · Media '+nfmt(res.numeric?.[k],4)+'<br>'+nfmt(res.interval?.[0])+'–'+nfmt(res.interval?.[1])+' s · unidades relativas del modelo</figcaption></figure>';
     }
-    return '<h3>Predicción de señal BOLD para el sujeto medio</h3><p>La señal BOLD está relacionada con los cambios de oxigenación de la sangre. Estos mapas proceden de una predicción de TRIBE v2.</p><div class="pn-figures">'+cols.map(figure).join("")+'</div><p>'+esc(res.summary)+'</p>'+
+    const profile=acoustic(res) ? '<p class="pn-profile"><strong>Modelo con solo canal acústico.</strong> '+(["A","B"].every(v=>res.metadata?.inputs?.[v]?.type==="text")?"TRIBE v2 procesó una locución de referencia de cada texto. ":"")+'La interpretación se limita al sonido de ambas piezas.</p>' : "";
+    return '<h3>Predicción de señal BOLD para el sujeto medio</h3>'+profile+'<div class="pn-figures">'+cols.map(figure).join("")+'</div>'+demoPlayers(r,job)+'<p>La señal BOLD está relacionada con los cambios de oxigenación de la sangre. Estos mapas son predicciones de TRIBE v2.</p><p>'+esc(res.summary)+'</p>'+
       '<p>En B − A, un valor positivo indica una predicción mayor en B. Ventana de '+nfmt(res.interval?.[0])+' a '+nfmt(res.interval?.[1])+' s. '+nfmt(res.matched,0)+' tiempos emparejados. Sin correspondencia en A: '+nfmt(res.excluded?.A,0)+'. En B: '+nfmt(res.excluded?.B,0)+'.</p>'+
       '<dl class="pn-values"><dt>Fragmento A</dt><dd>'+esc(res.excerpts?.A||"Consulte la pieza en el tramo indicado.")+'</dd><dt>Fragmento B</dt><dd>'+esc(res.excerpts?.B||"Consulte la pieza en el tramo indicado.")+'</dd></dl>'+
       '<p><strong>Pregunta editorial.</strong> ¿Qué instrucción o cambio de escena explica que merezca la pena volver a probar este tramo?</p>'+distances(res.distance)+
-      '<details><summary>Ficha de la ejecución</summary><p>Identificador '+esc(job.id)+' · Alineación '+(res.aligned==="landmark"?"al requisito":"al inicio")+'.</p><pre>'+esc(JSON.stringify(res.metadata||{},null,2))+'</pre></details>';
+      technicalSummary(res,job);
   }
   function distances(rows) {
     if(!Array.isArray(rows) || !rows.length)return "";
@@ -248,7 +302,7 @@ window.Panels = (() => {
   }
   function inferenceBox(r,j) {
     const m=Lab.state.motor||{}, res=j?.result;
-    if(j?.status==="done" && res) return figures(res,j);
+    if(j?.status==="done" && res) return figures(res,j,r);
     let status = j?.message || m.message || "TRIBE v2 pendiente de autorización";
     if (m.enabled && !j) status="El motor está disponible. Compare las dos piezas para generar los mapas.";
     return '<div class="pn-notice"><strong>'+esc(status)+'</strong><p>El informe del taller puede consultarse con las respuestas disponibles.</p></div>';
@@ -286,18 +340,21 @@ window.Panels = (() => {
   function reportText(r,j) {
     const changed = r.change || "Cambio pendiente de definir", focus = r.anchor || "la escena en que aparece el requisito";
     const text = suggested.get(r.id);
-    return '<section><h2>¿Qué cambiamos?</h2><dl class="pn-values"><dt>Decisión del cliente</dt><dd>'+esc(r.objective)+'</dd><dt>Cambio entre las piezas</dt><dd>'+esc(changed)+'</dd><dt>Hipótesis editorial</dt><dd>'+esc(r.hypothesis)+'</dd><dt>Métrica principal</dt><dd>'+esc(r.metric)+'</dd><dt>Caso de transferencia</dt><dd>'+esc(r.question)+'</dd><dt>Respuesta prevista</dt><dd>'+esc(r.options[r.correct])+'</dd><dt>Criterio para el motivo</dt><dd>'+esc(r.criterion)+'</dd></dl>'+
+    const cortical = '<section class="pn-cortical"><h2>¿Dónde difieren las predicciones?</h2>'+inferenceBox(r,j)+'</section>';
+    const actual = entries(r).length>0;
+    const workshop = '<section><h2>¿Qué ocurrió en el taller?</h2>'+(actual?'<div class="pn-pair">'+evidence(r,"A")+evidence(r,"B")+'</div><h3>Decisiones de las parejas</h3>'+'<div data-motives>'+motiveTable(r)+'</div>':'<p>La ronda todavía no tiene respuestas de parejas.</p>')+'</section>';
+    const hasMaps=j?.status==="done" && j.result;
+    return (hasMaps?cortical:"")+'<section><h2>¿Qué cambiamos?</h2><dl class="pn-values"><dt>Decisión del cliente</dt><dd>'+esc(r.objective)+'</dd><dt>Cambio entre las piezas</dt><dd>'+esc(changed)+'</dd><dt>Hipótesis editorial</dt><dd>'+esc(r.hypothesis)+'</dd><dt>Métrica principal</dt><dd>'+esc(r.metric)+'</dd><dt>Caso de transferencia</dt><dd>'+esc(r.question)+'</dd><dt>Respuesta prevista</dt><dd>'+esc(r.options[r.correct]||"Caso pendiente")+'</dd><dt>Criterio para el motivo</dt><dd>'+esc(r.criterion)+'</dd></dl>'+
       (r.parentId?'<p>Revisión de la ronda '+esc(r.parentId)+'. Motivo del cambio: '+esc(r.revisionReason)+'. Respuesta esperada: '+esc(r.expected)+'.</p>':'')+'</section>'+
-      '<section><h2>¿Qué ocurrió en el taller?</h2><div class="pn-pair">'+evidence(r,"A")+evidence(r,"B")+'</div><h3>Decisiones de las parejas</h3>'+motiveTable(r)+'</section>'+
-      '<section><h2>¿Dónde difieren las predicciones?</h2>'+inferenceBox(r,j)+'</section>'+
-      '<section><h2>¿Qué significa para la pieza?</h2>'+editorialReading(r,j)+'<p>'+esc(decision(r))+'</p><p><strong>Tramo que revisar.</strong> '+esc(focus)+'.</p><p><strong>Siguiente prueba.</strong> Mantenga la decisión objetivo, corrija una escena y pida a otras parejas que apliquen el requisito en un caso nuevo.</p>'+
+      workshop+(hasMaps?"":cortical)+
+      '<section><h2>¿Qué significa para la pieza?</h2>'+editorialReading(r,j)+'<p>'+esc(decision(r,j))+'</p><p><strong>Tramo que revisar.</strong> '+esc(focus)+'.</p><p><strong>Siguiente prueba.</strong> Mantenga la decisión objetivo, corrija una escena y pida a otras parejas que apliquen el requisito en un caso nuevo.</p>'+
       (text?'<h3>Borrador editorial asistido por IA</h3><p class="pn-verbatim">'+esc(text)+'</p>':'')+'</section>'+
       '<footer>'+(r.fictional||r.example?'Material ficticio del taller · ':'')+'Ronda '+esc(r.id)+' · '+esc(r.status==="closed"?"Cerrada":r.status==="open"?"Abierta":"Preparada")+' · '+esc(r.A.type)+' / '+esc(r.B.type)+'. Las decisiones y los motivos proceden de las parejas. Los valores corticales, si están disponibles, proceden del modelo.</footer>';
   }
-  const exportCss = 'html{color:#1d1d1f;background:white;font:16px/1.5 system-ui,sans-serif}body{max-width:980px;margin:40px auto;padding:0 24px}h1{font-size:38px;line-height:1.04}h2{font-size:24px;margin-top:1.5em}h3{font-size:18px}section{border-top:1px solid #ddd;margin-top:22px;padding-top:8px}dt,strong,summary{font-weight:bold}dd{margin:0 0 .55em}.pn-pair,.pn-figures{display:flex;flex-wrap:wrap;gap:12px}.pn-stat,figure{flex:1;min-width:190px;padding:12px;margin:0;border:1px solid #ccc;border-radius:12px}.pn-big{font-size:28px}.pn-figures img,.pn-curve{width:100%;height:auto}.pn-curve{height:88px}.pn-axis{display:flex;justify-content:space-between}table{width:100%;border-collapse:collapse;font-size:.88rem}td,th{padding:7px;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}p,td,dd,pre{overflow-wrap:anywhere;white-space:pre-wrap}td p{margin:4px 0}td small{display:block}footer,small{font-size:.83rem;color:#48484b}footer{margin-top:24px}figure,tr,.pn-stat{break-inside:avoid}h2,h3{break-after:avoid}@page{margin:15mm}@media print{body{margin:0;padding:0}details:not([open])>summary{display:none}details[open]>summary{display:block;font-weight:bold}}';
+  const exportCss = 'html{color:#1d1d1f;background:white;font:16px/1.5 system-ui,sans-serif}body{max-width:980px;margin:40px auto;padding:0 24px}h1{font-size:38px;line-height:1.04}h2{font-size:24px;margin-top:1.5em}h3{font-size:18px}section{border-top:1px solid #ddd;margin-top:22px;padding-top:8px}dt,strong,summary{font-weight:bold}dd{margin:0 0 .55em}.pn-pair,.pn-figures{display:flex;flex-wrap:wrap;gap:12px}.pn-stat,figure{flex:1;min-width:190px;padding:12px;margin:0;border:1px solid #ccc;border-radius:12px}.pn-big{font-size:28px}.pn-figures img,.pn-curve{width:100%;height:auto}audio{width:100%;max-width:380px;display:block}.pn-curve{height:88px}.pn-axis{display:flex;justify-content:space-between}table{width:100%;border-collapse:collapse;font-size:.88rem}td,th{padding:7px;text-align:left;border-bottom:1px solid #ddd;vertical-align:top}p,td,dd,pre{overflow-wrap:anywhere;white-space:pre-wrap}td p{margin:4px 0}td small{display:block}footer,small{font-size:.83rem;color:#48484b}footer{margin-top:24px}figure,tr,.pn-stat{break-inside:avoid}h2,h3{break-after:avoid}@page{margin:15mm}@media print{body{margin:0;padding:0}details:not([open])>summary{display:none}details[open]>summary{display:block;font-weight:bold}}';
   function exportDoc(r,j) {
     const title="Informe de neuromarketing de contenidos";
-    const summary='<header><p>Leroy Merlin Lab Neuro N</p><h1>'+title+'</h1><h2>'+esc(r.title)+'</h2><p>'+esc(r.objective)+'</p><p><strong>Decisión práctica.</strong> '+esc(decision(r))+'</p><small>Exportación del '+esc(new Date().toLocaleString("es-ES"))+'</small></header>';
+    const summary='<header><p>Leroy Merlin Lab Neuro N</p><h1>'+title+'</h1><h2>'+esc(r.title)+'</h2><p>'+esc(r.objective)+'</p><p><strong>Decisión práctica.</strong> '+esc(decision(r,j))+'</p><small>Exportación del '+esc(new Date().toLocaleString("es-ES"))+'</small></header>';
     let body = reportText(r,j) + '<section><h2>Material de la ronda</h2>'+["A","B"].map(v=>{const p=r[v];return '<h3>Versión '+v+'</h3>'+(p.type==="text"?pieceView(p,"Versión "+v):'<p>'+esc(p.name||"Archivo multimedia")+' · '+esc(p.mime||p.type)+(num(p.duration)?" · "+nfmt(p.duration)+" s":"")+'</p>');}).join("")+'</section>';
     body = body.replaceAll("<details><summary>Ficha","<details open><summary>Ficha");
     /* Numeric time series remain expandable in the standalone file. */
@@ -335,12 +392,15 @@ window.Panels = (() => {
       const views=Array.isArray(j.portableViews)?j.portableViews:[];
       if(views.length<2)return "";
       const names={lateral:"Lateral",medial:"Medial",dorsal:"Superior",ventral:"Inferior"};
-      return '<div class="pn-box"><form class="pn-viewform" data-id="snapshot"><label>Vistas calculadas en Colab<select name="snapshot">'+views.map((v,i)=>'<option value="'+esc(Number.isInteger(v.index)?v.index:i)+'"'+((j.snapshot??0)===(v.index??i)?" selected":"")+'>'+esc((names[v.view]||v.view||"Mapa")+" · "+nfmt(v.interval?.[0])+"–"+nfmt(v.interval?.[1])+" s · "+(v.aligned==="landmark"?"al requisito":"al inicio")+(v.angle?" · giro "+v.angle+"°":""))+'</option>').join("")+'</select></label><button type="submit" class="pn-button">Abrir vista</button></form></div>';
+      return '<div class="pn-box"><form class="pn-viewform" data-id="snapshot"><label>Vistas guardadas en la ejecución<select name="snapshot">'+views.map((v,i)=>'<option value="'+esc(Number.isInteger(v.index)?v.index:i)+'"'+((j.snapshot??0)===(v.index??i)?" selected":"")+'>'+esc((names[v.view]||v.view||"Mapa")+" · "+nfmt(v.interval?.[0])+"–"+nfmt(v.interval?.[1])+" s · "+(v.aligned==="landmark"?"al requisito":"al inicio")+(v.angle?" · giro "+v.angle+"°":""))+'</option>').join("")+'</select></label><button type="submit" class="pn-button">Abrir vista</button></form></div>';
     }
-    return '<details class="pn-box"><summary>Explorar otros tramos y vistas</summary><form data-id="viewform" class="pn-viewform">'+
+    const landmarkValue=v=>r.landmarks?.[v]??(res.aligned==="landmark"?res.offsets?.[v]:builtInJob(j)?res.metadata.inputs[v].blocks?.find(x=>x.text.split("\n")[0]==="Requisito")?.start:"");
+    const span=res.extent||[start,end];
+    const slider=span.every(num)&&span[1]>span[0]?'<label class="pn-scrub">Desplazar el tramo<span data-tramo>'+nfmt(start)+'–'+nfmt(end)+' s</span><input aria-label="Desplazar el tramo de comparación" type="range" min="'+esc(span[0])+'" max="'+esc(Math.max(span[0],span[1]-(end-start)))+'" value="'+esc(start)+'" step="1" data-scrub></label>':"";
+    return '<details class="pn-box"><summary>Explorar otros tramos y vistas</summary><form data-id="viewform" class="pn-viewform">'+slider+
       '<label>Desde (s)<input name="start" type="number" step="any" value="'+esc(start)+'" required></label><label>Hasta (s)<input name="end" type="number" step="any" value="'+esc(end)+'" required></label>'+
       '<label>Giro (°)<input name="angle" type="number" step="1" min="-180" max="180" value="'+esc(res.angle||0)+'"></label>'+
-      '<label>Hito A (s)<input name="a" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(r.landmarks?.A??(res.aligned==="landmark"?res.offsets?.A:""))+'"></label><label>Hito B (s)<input name="b" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(r.landmarks?.B??(res.aligned==="landmark"?res.offsets?.B:""))+'"></label>'+
+      '<label>Hito A (s)<input name="a" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(landmarkValue("A")??"")+'"></label><label>Hito B (s)<input name="b" type="number" step="any" min="0" placeholder="Opcional" value="'+esc(landmarkValue("B")??"")+'"></label>'+
       '<label>Alineación<select name="align"><option value="start">Al inicio</option><option value="landmark"'+(res.aligned==="landmark"?" selected":"")+'>Al requisito</option></select></label>'+
       '<label>Vista cortical<select name="view">'+[["lateral","Lateral"],["medial","Medial"],["dorsal","Superior"],["ventral","Inferior"]].map(([value,label])=>'<option value="'+value+'"'+((j.view||res.view)===value?" selected":"")+'>'+label+'</option>').join("")+'</select></label>'+
       '<button class="pn-button" type="submit">Aplicar ventana</button></form></details>';
@@ -363,7 +423,7 @@ window.Panels = (() => {
       card.querySelector("[data-keep]").onclick=async e=>{
         const trigger=e.currentTarget;trigger.disabled=true;
         try{await Lab.api(roundUrl(r)+"/label",{entryId:entry.id,label:select.value});await Lab.refresh();entry.label=select.value;
-          const report=id("report");if(report)report.innerHTML=reportText(r,jobs.get(r.id));
+          const motives=id("report")?.querySelector("[data-motives]");if(motives)motives.innerHTML=motiveTable(r);
           message(card.querySelector("[data-review-status]"),"Etiqueta guardada.");}
         catch(e){message(card.querySelector("[data-review-status]"),errorMessage(e),true);}finally{trigger.disabled=false;}
       };
@@ -372,15 +432,24 @@ window.Panels = (() => {
       };
     });
   }
-  async function results(r) {
-    let j=jobs.get(r.id), jobId=r.analysisId||j?.id;
+  async function results(r, suppliedJob) {
+    let j=suppliedJob||jobs.get(r.id), jobId=r.analysisId||j?.id;
     const token=page(roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title));
     function paint() {
       if(!token.isConnected)return;
-      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+'<div class="pn-decision"><strong>Decisión práctica</strong><p>'+esc(decision(r))+'</p></div><div class="pn-actions">'+button("download","Descargar informe HTML",true)+button("pdf","Imprimir o guardar PDF")+button("sync","Actualizar datos")+'</div><article data-id="report" class="pn-report">'+reportText(r,j)+'</article>'+viewer(r,j)+colabTools()+material(r,j)+blindReview(r)+
+      const hasMaps=j?.status==="done" && j.result;
+      const decisionBox='<div class="pn-decision"><strong>Decisión práctica</strong><p>'+esc(decision(r,j))+'</p></div>';
+      const exportButtons='<div class="pn-actions">'+button("download","Descargar informe HTML",true)+button("pdf","Imprimir o guardar PDF")+button("sync","Actualizar datos")+'</div>';
+      token.classList.toggle("pn-mapreport",!!hasMaps);
+      const review='<article data-id="report" class="pn-report">'+reportText(r,j)+'</article>';
+      token.innerHTML=roundHead(r,"Informe de neuromarketing de contenidos",r.objective||r.title)+(hasMaps?review+decisionBox+exportButtons:decisionBox+exportButtons+review)+(hasMaps?'':viewer(r,j))+colabTools()+material(r,j)+blindReview(r)+
         '<div class="pn-actions">'+button("testing","Ver prueba con parejas")+button("correction","Corregir una escena")+
         (Lab.state.motor?.enabled && !["running","queued","done"].includes(j?.status)?button("analyze","Comparar mis dos piezas"):"")+
         (window.Settings?.improveReport?button("ai","Redactar interpretación con IA"):"")+'</div>'+feedback;
+      if(hasMaps){
+        const mapRow=id("report").querySelector(".pn-figures");
+        if(mapRow)mapRow.insertAdjacentHTML("afterend",viewer(r,j));
+      }
       handle("sync",()=>update(r,results));
       handle("download",()=>saveFile("informe-"+artifactName(r.id)+".html",exportDoc(r,j),"text/html;charset=utf-8"));
       handle("pdf",()=>printDoc(r,j));
@@ -394,9 +463,18 @@ window.Panels = (() => {
         const ev={objective:r.objective,change:r.change,question:r.question,hypothesis:r.hypothesis,metric:r.metric,counts:{A:filter(counts(r,"A")),B:filter(counts(r,"B"))},cortical:{available:j?.status==="done",interval:j?.result?.interval||null,distance:mean}};
         const text=await Settings.improveReport(ev);if(text){suggested.set(r.id,text);paint();message(id("feedback"),"Borrador incorporado al informe. Puede guardarlo con «Descargar informe HTML».");}
       });
-      bindColab(r,async out=>{j=out;jobId=out.id;jobs.set(r.id,j); r=live(r);paint();message(id("colab-feedback"),"Mapas incorporados al informe de esta ronda.");});
+      bindColab(r,async out=>{j=out;jobId=out.id;jobs.set(r.id,j); r=live(r);await loadDemoAudio(r,j);paint();message(id("colab-feedback"),"Mapas incorporados al informe de esta ronda.");});
       const snaps=id("snapshot");if(snaps)snaps.onsubmit=async e=>{e.preventDefault();const ix=Number(new FormData(snaps).get("snapshot"));const btn=snaps.querySelector("button");btn.disabled=true;try{const next=await Lab.api("/api/analysis/"+enc(jobId)+"?snapshot="+ix);if(!token.isConnected)return;j=next;j.snapshot=ix;jobs.set(r.id,j);paint();}catch(err){message(id("feedback"),errorMessage(err),true);}finally{btn.disabled=false;}};
-      const f=id("viewform");if(f)f.onsubmit=async e=>{
+      const f=id("viewform");
+      if(f){
+        const slider=f.querySelector("[data-scrub]"),lo=f.elements.start,hi=f.elements.end;
+        if(slider){
+          const describe=()=>{f.querySelector("[data-tramo]").textContent=nfmt(+lo.value)+"–"+nfmt(+hi.value)+" s";slider.setAttribute("aria-valuetext",f.querySelector("[data-tramo]").textContent);};
+          slider.oninput=()=>{const length=Math.max(1,+hi.value-(+lo.value));lo.value=slider.value;hi.value=+slider.value+length;describe();};
+          lo.oninput=hi.oninput=()=>{const length=Math.max(0,+hi.value-(+lo.value));slider.max=Math.max(+slider.min,(j.result.extent||j.result.interval)[1]-length);slider.value=lo.value;describe();};
+        }
+      }
+      if(f)f.onsubmit=async e=>{
         e.preventDefault();const query=new URLSearchParams(new FormData(f)),send=f.querySelector("button");for(const key of ["a","b"])if(!query.get(key))query.delete(key);
         if(Number(query.get("end"))<=Number(query.get("start"))){message(id("feedback"),"El final del tramo debe ser posterior al inicio.",true);return;}
         send.disabled=true;try{const next=await Lab.api("/api/analysis/"+enc(jobId)+"?"+query);if(!token.isConnected)return;j=next;j.view=query.get("view");jobs.set(r.id,j);paint();id("report").querySelector("figure")?.scrollIntoView({block:"center"});}
@@ -404,13 +482,15 @@ window.Panels = (() => {
       };
       setClips();bindReview(r);
     }
+    if(builtInJob(j)){try{await loadDemoAudio(r,j);}catch(e){if(token.isConnected)Lab.toast?.(errorMessage(e));}}
+    if(!token.isConnected)return;
     paint();
     if(!jobId)return;
     let timer;
     stop=()=>clearTimeout(timer);
     async function poll() {
       if(!token.isConnected)return;
-      try{const next=await Lab.api("/api/analysis/"+enc(jobId));if(!token.isConnected)return;j=next;jobs.set(r.id,j);paint();if(["running","queued"].includes(j.status))timer=setTimeout(poll,2600);}
+      try{const next=await Lab.api("/api/analysis/"+enc(jobId));if(!token.isConnected)return;j=next;jobs.set(r.id,j);try{await loadDemoAudio(r,j);}catch(err){if(token.isConnected)Lab.toast?.(errorMessage(err));}if(!token.isConnected)return;paint();if(["running","queued"].includes(j.status))timer=setTimeout(poll,2600);}
       catch(e){if(token.isConnected)message(id("feedback"),errorMessage(e),true);}
     }
     if(!j || j.status==="running" || j.status==="queued") await poll();

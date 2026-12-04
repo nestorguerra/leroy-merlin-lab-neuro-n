@@ -1,0 +1,23 @@
+{
+  "format": "neuro-n.matrices-corticales",
+  "version": 1,
+  "runId": "9fa76ea2551d13f5a518f60848457e7a",
+  "demoSHA256": "527105df23eb30fa64b67f664e2f2118233a0584f380f3db157ecf484dd2b69a",
+  "vertices": 20484,
+  "hemisphereVertices": 10242,
+  "hemisphereFaces": 20480,
+  "rows": {
+    "A": 18,
+    "B": 18
+  },
+  "files": {
+    "cortical-senales.bin": {
+      "sha256": "2a744acba561d9fff07ecdc47679cdcdb22ae4da63c60519ef18bced7308e99d",
+      "bytes": 2950272
+    },
+    "cortical-superficie.bin": {
+      "sha256": "fb68999fcac80cd741ba25b900d4d325953382396aa6425b905f0f4cff31cd72",
+      "bytes": 491568
+    }
+  }
+}

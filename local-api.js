@@ -166,7 +166,8 @@
     }
     if (!round.title) fail('Escriba un título para la ronda.');
     if (!round.objective) fail('Escriba la decisión que debe tomar el cliente.');
-    if (!round.question) fail('Escriba el caso que debe resolver la pareja.');
+    round.analysisOnly = input.analysisOnly === true;
+    if (!round.analysisOnly && !round.question) fail('Escriba el caso que debe resolver la pareja.');
     if (typeof input.anchor === 'string') round.anchor = cleanText(input.anchor, 5000);
     if (input.landmarks && typeof input.landmarks === 'object') {
       round.landmarks = {};
@@ -177,11 +178,11 @@
     }
     round.A = cleanPiece(input.A);
     round.B = cleanPiece(input.B);
-    round.options = validateOptions(input.options);
-    if (!Number.isInteger(input.correct) || input.correct < 0 || input.correct >= round.options.length) {
+    round.options = round.analysisOnly ? [] : validateOptions(input.options);
+    if (!round.analysisOnly && (!Number.isInteger(input.correct) || input.correct < 0 || input.correct >= round.options.length)) {
       fail('Indique qué opción se considera correcta.');
     }
-    round.correct = input.correct;
+    round.correct = round.analysisOnly ? null : input.correct;
     round.parentId = input.parentId || null;
     round.example = input.example === true;
     round.fictional = input.fictional === true;
@@ -300,14 +301,20 @@
     if (parts[1] === 'join' && post && parts.length <= 4) return participantRequest(parts[2], parts[3], payload);
     if (parts[1] === 'analysis' && parts.length === 3 && !post) {
       const params = new URLSearchParams(path.split('?')[1] || '');
-      return transaction(['analyses'], 'readonly', async tables => {
-        const job = await read(tables.analyses.get(parts[2]));
-        if (!job) fail('No se encuentra el análisis importado.', 404);
+      const job = await transaction(['analyses'], 'readonly', tables => read(tables.analyses.get(parts[2])));
+      if (!job) fail('No se encuentra el análisis de la ronda.', 404);
+      if (job.sourceRunId) {
+        const reference = job.results[0];
+        if (!params.size) return demoView(job, reference);
+        const engine = await import('./cortical.js');
+        const {manifest} = await engine.demo();
+        if (manifest.runId !== job.sourceRunId) fail('El recurso publicado ha cambiado. Abra de nuevo el ejemplo para vincular sus mapas.', 409);
+        return demoView(job, await engine.windowResult(params,reference,job.landmarks));
+      }
         if ([...params.keys()].some(k => k !== 'snapshot')) fail('Esta consulta requiere el motor en directo. Elija una vista incluida en el archivo de Colab.');
         const position = params.get('snapshot') || '0';
         if (!/^\d+$/.test(position) || Number(position) >= job.results.length) fail('La vista solicitada no está incluida en el resultado.');
         return portableView(job, Number(position));
-      });
     }
     if (parts[3] === 'analysis') fail('El permiso didáctico está confirmado. GitHub Pages necesita que conecte un motor GPU o importe el resultado de Colab para mostrar las predicciones.', 503);
     if (parts[1] !== 'rounds') fail('Esta operación requiere el servicio privado.', 404);
@@ -330,7 +337,14 @@
       if (!post && parts.length === 3) return roundForAuthor(tables, round);
       if (!post) fail('Ruta de ronda desconocida.', 404);
       switch (parts[3]) {
+        case 'case': {
+          if (round.status !== 'draft' || !round.analysisOnly) fail('El caso de esta ronda ya está fijado.', 409);
+          const checked = sanitizeRound({...round,...Object.fromEntries(['question','options','correct','criterion'].map(k=>[k,payload[k]])),analysisOnly:false});
+          for (const k of ['question','options','correct','criterion','analysisOnly']) round[k]=checked[k];
+          break;
+        }
         case 'open':
+          if (round.analysisOnly) fail('Prepare el caso antes de abrir la ronda a las parejas.',409);
           if (round.status === 'closed') fail('Para repetir la prueba, cree una nueva ronda.', 409);
           round.status = 'open'; break;
         case 'close':
@@ -511,5 +525,38 @@
     });
   }
 
-  window.LocalAPI = {request, exportInvite, acceptInvite, exportResponse, importResponse, exportAnalysisInput, importAnalysis};
+  function demoView(job,result) {
+    return {id:job.id,roundId:job.roundId,status:'done',message:'Predicción acústica de referencia. Piezas comprobadas por SHA-256.',
+      portable:false,interactive:true,sourceRunId:job.sourceRunId,sourceRoundId:job.sourceRoundId,pieces:{A:'calculada',B:'calculada'},result};
+  }
+
+  async function attachDemo(roundId) {
+    const input=await analysisInputs(roundId);
+    if (input.pieces.A.type !== 'text' || input.pieces.B.type !== 'text') throw demoMismatch();
+    const engine=await import('./cortical.js'), {bundle}=await engine.demo();
+    const original=bundle.job, metadata=original.result.metadata;
+    if (['A','B'].some(k=>input.sha256[k] !== metadata.inputs[k].sha256 || input.pieces[k].type !== metadata.inputs[k].type)) throw demoMismatch();
+    // Keep the original run and its round intact. The local record associates this
+    // round's exact source texts with a previously computed pair of predictions.
+    const reference=verifiedResult(original,original.id,{...input,roundId:original.roundId});
+    const attached={id:'demo-'+roundId,roundId,sourceRunId:original.id,sourceRoundId:original.roundId,results:[reference],landmarks:input.landmarks};
+    return transaction(['rounds','analyses'], 'readwrite', async tables=>{
+      const round=await roundById(tables,roundId);
+      if (round.analysisId && round.analysisId !== attached.id) {
+        const prior=await read(tables.analyses.get(round.analysisId));
+        if (prior) return portableView(prior);
+      }
+      round.analysisId=attached.id;
+      await read(tables.analyses.put(attached));
+      await read(tables.rounds.put(round));
+      return demoView(attached,reference);
+    });
+  }
+
+  function demoMismatch() {
+    const error=new Error('Las piezas de esta ronda son distintas de las de la demostración. Procéselas en Colab o con su servicio privado.');
+    error.status=422;error.code='DEMO_PIECES_MISMATCH';return error;
+  }
+
+  window.LocalAPI = {request, exportInvite, acceptInvite, exportResponse, importResponse, exportAnalysisInput, importAnalysis, attachDemo};
 })();

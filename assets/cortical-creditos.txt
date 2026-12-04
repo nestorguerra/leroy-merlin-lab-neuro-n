@@ -1,0 +1,52 @@
+Leroy Merlin Lab Neuro N · Procedencia de los recursos corticales
+
+El ejemplo de la toma de agua contiene predicciones acústicas de la locución
+española de dos piezas ficticias. La voz se sintetizó con eSpeak NG. Las
+predicciones proceden del modelo facebook/tribev2 de Meta Platforms, Inc.,
+con su extractor facebook/w2v-bert-2.0. El informe y el manifiesto vinculan
+los recursos a una ejecución y a las huellas SHA-256 de los dos estímulos.
+
+Modelo y licencia de Meta (CC BY-NC 4.0)
+https://huggingface.co/facebook/tribev2
+https://creativecommons.org/licenses/by-nc/4.0/
+
+Superficie cortical. Plantilla fsaverage5 de FreeSurfer, superficies infladas
+izquierda y derecha incluidas en Nilearn 0.12.1. Este visor conserva las
+coordenadas y la numeración de sus vértices y caras. Convierte los archivos
+GIFTI a un contenedor binario y proyecta la malla en el navegador.
+https://nilearn.github.io/stable/modules/generated/nilearn.datasets.fetch_surf_fsaverage.html
+https://surfer.nmr.mgh.harvard.edu/
+
+Escalas visuales. Colores divergentes PuOr y RdBu de ColorBrewer, Cynthia A.
+Brewer, Mark Harrower y Pennsylvania State University. Adaptación lineal de
+los once colores para la representación estática en el navegador.
+https://colorbrewer2.org/
+
+Licencia incluida con Nilearn 0.12.1
+
+Copyright (c) The nilearn developers.
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+3. Neither the name of the University nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE REGENTS AND CONTRIBUTORS ``AS IS'' AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED.  IN NO EVENT SHALL THE REGENTS OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+SUCH DAMAGE.

@@ -177,14 +177,21 @@ window.Panels = (() => {
   function testing(r) {
     if(r.analysisOnly){Lab.renderCase(r);return;}
     const u = new URL(Lab.joinURL(r.joinCode),location.href);
+    const service = Lab.getConnection?.().url;
+    const hostname = service ? new URL(service, location.href).hostname.toLowerCase() : "";
+    const loopback = hostname === "localhost" || hostname.endsWith(".localhost") || hostname === "[::1]" || /^127\./.test(hostname);
+    const shareLink = !!service && !loopback;
+    let pendingTicket;
     const isOpen = r.status==="open", isClosed = r.status==="closed";
     const intro = isOpen ? "La ronda está abierta. Entregue una invitación a cada pareja." : isClosed ? "La recogida de respuestas ha terminado." : "Al abrir la ronda quedarán fijados las piezas, el caso y el criterio de corrección.";
     page(roundHead(r,"Prueba con parejas", intro) + '<section class="pn-box"><h2>'+(isOpen?"Invitar a una pareja":isClosed?"Ronda cerrada":"Abrir la ronda")+'</h2>'+
-      (isOpen ? (local() ? '<p>En este navegador, abra la evaluación y ceda el dispositivo. Para otro equipo, descargue una invitación distinta por pareja. Cada archivo contiene una sola pieza. Al terminar, incorpore su respuesta aquí.</p>' :
-        '<p>Comparta el enlace con las parejas evaluadoras. Cada pareja recibirá una sola pieza y responderá de forma anónima.</p>') +
+      (isOpen ? (shareLink ? '<p>Comparta el enlace de participación con las parejas que tengan acceso al servicio privado. También puede entregar una invitación por archivo.</p>' :
+        '<p>En este dispositivo, abra la evaluación y ceda el equipo a la pareja. Para otro dispositivo, descargue una invitación distinta por pareja. Cada archivo contiene una sola pieza. Al terminar, incorpore su respuesta aquí.</p>') +
         '<div class="pn-actions"><a class="pn-button pn-primary" target="_blank" rel="noopener noreferrer" href="'+esc(u.href)+'">Abrir evaluación</a>'+
-          (local() ? button("invite","Descargar invitación para otra pareja") + button("import","Incorporar respuesta") : button("copy","Copiar enlace de participación")) + '</div>' +
-          (local() ? '<input hidden type="file" data-id="response-file" accept=".json,application/json">' : '<input readonly class="pn-url" aria-label="Enlace de participación" value="'+esc(u.href)+'">') :
+          (shareLink ? button("copy","Copiar enlace de participación") : "")+
+          button("invite","Descargar invitación para otra pareja")+button("import","Incorporar respuesta")+'</div>'+
+          (shareLink ? '<input readonly class="pn-url" aria-label="Enlace de participación" value="'+esc(u.href)+'">' : "")+
+          '<input hidden type="file" data-id="response-file" accept=".json,application/json">' :
         isClosed ? '<p>Puede consultar el informe y preparar una nueva revisión.</p>' : '<p>Las parejas verán el caso después de consultar la pieza que les toque.</p>'+button("start","Abrir prueba con parejas",true))+
       '</section><section class="pn-box"><h2>Participación</h2>'+progress(r)+'<div class="pn-actions">'+button("sync","Actualizar recuentos")+(isOpen?button("end","Cerrar ronda"):"")+'</div></section>'+navigation(r)+feedback);
     handle("sync",()=>update(r,testing));
@@ -193,10 +200,10 @@ window.Panels = (() => {
     handle("start",async()=>{await Lab.api(roundUrl(r)+"/open",{});await update(r,testing);});
     handle("end",async()=>{if(!window.confirm("¿Cerrar esta ronda? Las parejas pendientes ya no podrán entregar su respuesta."))return;await Lab.api(roundUrl(r)+"/close",{});await update(r,testing);});
     handle("copy",async()=>{try{await navigator.clipboard.writeText(u.href);message(id("feedback"),"Enlace copiado.");}catch{pane().querySelector(".pn-url").select();message(id("feedback"),"Enlace seleccionado para copiar.");}});
-    handle("invite",async()=>{const out=await LocalAPI.exportInvite(r.id); saveFile("invitacion-"+artifactName(out.id || randomId().slice(0,8))+".json",JSON.stringify(out),"application/json"); await update(r,testing); message(id("feedback"),"Invitación preparada. En el otro dispositivo, abra la app y elija «Abrir invitación».");});
+    handle("invite",async()=>{pendingTicket ||= Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,"0")).join("");const out=service?await Lab.api(roundUrl(r)+"/invitation",{ticket:pendingTicket}):await LocalAPI.exportInvite(r.id); saveFile("invitacion-"+artifactName(out.code)+".json",JSON.stringify(out),"application/json");pendingTicket=null; await update(r,testing); message(id("feedback"),"Invitación preparada. En el otro dispositivo, abra la app y elija «Abrir invitación».");});
     handle("import",()=>id("response-file").click());
     id("response-file")?.addEventListener("change",async e=>{
-      try{const file=e.target.files[0]; if(!file)return;if(file.size>1024*1024)throw new Error("El archivo de respuesta es demasiado grande."); const out=await LocalAPI.importResponse(r.id,JSON.parse(await file.text()));await update(r,testing);message(id("feedback"),out.duplicate?"Esta respuesta ya estaba incorporada.":"Respuesta incorporada.");}
+      try{const file=e.target.files[0]; if(!file)return;if(file.size>1024*1024)throw new Error("El archivo de respuesta es demasiado grande."); const data=JSON.parse(await file.text()); const out=service?await Lab.api(roundUrl(r)+"/response",data):await LocalAPI.importResponse(r.id,data);await update(r,testing);message(id("feedback"),out.duplicate?"Esta respuesta ya estaba incorporada.":"Respuesta incorporada.");}
       catch(e){message(id("feedback"),errorMessage(e),true);}finally{e.target.value="";}
     });
   }
@@ -272,7 +279,7 @@ window.Panels = (() => {
     const m=res.metadata||{}, inputs=m.inputs||{};
     const field=(k,v)=>v===undefined||v===null||v==="" ? "" : '<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>';
     return '<details><summary>Ficha de la ejecución</summary><dl class="pn-values">'+
-      field("Ejecución",j.sourceRunId||j.id)+field("Modelo y licencia",[m.model,m.license].filter(Boolean).join(" · "))+field("Revisión del código",m.code)+field("Revisión de los pesos",m.weights)+field("Superficie cortical",[m.mesh,num(m.vertices)?nfmt(m.vertices,0)+" vértices":"",num(m.nominalHz)?nfmt(m.nominalHz)+" Hz":""].filter(Boolean).join(" · "))+field("Cómputo",m.device)+field("Voz de referencia",m.voice)+field("Alineación",res.aligned==="landmark"?"Al requisito":"Al inicio")+field("Convención temporal",m.lag)+
+      field("Ejecución",j.sourceRunId||j.id)+field("Modelo y licencia",[m.model,m.license].filter(Boolean).join(" · "))+field("Revisión del código",m.code)+field("Revisión de los pesos",m.weights)+field("Superficie cortical",[m.mesh,num(m.vertices)?nfmt(m.vertices,0)+" vértices":"",num(m.nominalHz)?nfmt(m.nominalHz)+" Hz":""].filter(Boolean).join(" · "))+field("Cómputo",m.device)+field("Voz de referencia",["A","B"].some(v=>inputs[v]?.type==="text")?m.voice:null)+field("Alineación",res.aligned==="landmark"?"Al requisito":"Al inicio")+field("Convención temporal",m.lag)+
       ["A","B"].map(v=>{const inp=inputs[v]||{};return field("Pieza "+v,[inp.type,num(inp.duration)?nfmt(inp.duration,2)+" s":"",Array.isArray(inp.modalities)?inp.modalities.join(", "):""].filter(Boolean).join(" · "));}).join("")+
       '</dl><details><summary>Metadatos completos</summary><pre>'+esc(JSON.stringify(m,null,2))+'</pre></details></details>';
   }
@@ -286,7 +293,8 @@ window.Panels = (() => {
       const name=k==="difference"?"B − A":"Versión "+k;
       return '<figure><a href="'+src+'" download="mapa-'+esc(k)+'-'+artifactName(job.sourceRunId || job.id)+'.png" title="Descargar mapa con su escala"><img src="'+src+'" alt="Predicción cortical para '+name+', ambos hemisferios"></a><figcaption><strong>'+name+'</strong><br>Escala de −'+nfmt(maximum,4)+' a +'+nfmt(maximum,4)+' · Media '+nfmt(res.numeric?.[k],4)+'<br>'+nfmt(res.interval?.[0])+'–'+nfmt(res.interval?.[1])+' s · unidades relativas del modelo</figcaption></figure>';
     }
-    const profile=acoustic(res) ? '<p class="pn-profile"><strong>Modelo con solo canal acústico.</strong> '+(["A","B"].every(v=>res.metadata?.inputs?.[v]?.type==="text")?"TRIBE v2 procesó una locución de referencia de cada texto. ":"")+'La interpretación se limita al sonido de ambas piezas.</p>' : "";
+    const visual = res.metadata?.profile==="audiovisual";
+    const profile=acoustic(res) ? '<p class="pn-profile"><strong>Modelo con solo canal acústico.</strong> '+(["A","B"].every(v=>res.metadata?.inputs?.[v]?.type==="text")?"TRIBE v2 procesó una locución de referencia de cada texto. ":"")+'La interpretación se limita al sonido de ambas piezas.</p>' : visual ? '<p class="pn-profile"><strong>Modelo audiovisual sin extractor lingüístico.</strong> '+["A","B"].map(v=>"Versión "+v+": "+esc((res.metadata.inputs?.[v]?.modalities||[]).join(", "))).join(". ")+'.</p>' : "";
     return '<h3>Predicción de señal BOLD para el sujeto medio</h3>'+profile+'<div class="pn-figures">'+cols.map(figure).join("")+'</div>'+demoPlayers(r,job)+'<p>La señal BOLD está relacionada con los cambios de oxigenación de la sangre. Estos mapas son predicciones de TRIBE v2.</p><p>'+esc(res.summary)+'</p>'+
       '<p>En B − A, un valor positivo indica una predicción mayor en B. Ventana de '+nfmt(res.interval?.[0])+' a '+nfmt(res.interval?.[1])+' s. '+nfmt(res.matched,0)+' tiempos emparejados. Sin correspondencia en A: '+nfmt(res.excluded?.A,0)+'. En B: '+nfmt(res.excluded?.B,0)+'.</p>'+
       '<dl class="pn-values"><dt>Fragmento A</dt><dd>'+esc(res.excerpts?.A||"Consulte la pieza en el tramo indicado.")+'</dd><dt>Fragmento B</dt><dd>'+esc(res.excerpts?.B||"Consulte la pieza en el tramo indicado.")+'</dd></dl>'+

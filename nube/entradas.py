@@ -3,7 +3,6 @@ import base64
 import hashlib
 import json
 import math
-import os
 import re
 import shutil
 import subprocess
@@ -20,7 +19,7 @@ FORMATS = {
     "video/mp4": ("video", "mp4", "mov"),
     "video/webm": ("video", "webm", "matroska"),
 }
-MIME_ALIASES = {"audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/mp3": "audio/mpeg"}
+MIME_ALIASES = {"audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/vnd.wave": "audio/wav", "audio/mp3": "audio/mpeg"}
 
 
 class Problem(Exception):
@@ -54,6 +53,8 @@ def verify_media(data, mime):
         try:
             head = subprocess.run(cmd, capture_output=True, timeout=8).stderr.decode("utf8", "replace")
             streams = [line for line in head.splitlines() if re.search(r"^\s*Stream #\d+:\d+", line)]
+            if kind == "audio":
+                streams = [line for line in streams if "(attached pic)" not in line]
             video = [line for line in streams if ": Video:" in line]
             audio = [line for line in streams if ": Audio:" in line]
             if ((kind == "audio" and (len(audio) != 1 or video)) or
@@ -120,6 +121,9 @@ def normalize(rid, obj):
             match = re.fullmatch(r"data:([^;,]+);base64", header, re.I)
             mime = match[1].lower() if match else ""
             mime = MIME_ALIASES.get(mime, mime)
+            declared = piece.get("mime", mime)
+            if not isinstance(declared, str) or MIME_ALIASES.get(declared.lower(), declared.lower()) != mime:
+                raise Problem(415, "La modalidad declarada y el fichero difieren.")
             if mime not in FORMATS or FORMATS[mime][0] != kind:
                 raise Problem(415, "Use WAV, MP3, MP4 o WebM.")
             if len(raw) > (MAX_BYTES + 2) // 3 * 4:

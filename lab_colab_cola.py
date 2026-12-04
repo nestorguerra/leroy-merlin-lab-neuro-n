@@ -24,7 +24,7 @@ TTL = 1800
 PULSE = 90
 MAX_RESULT = 30 * 1024**2
 MISSING = "La ronda no está disponible con esta credencial."
-LIMIT_MESSAGE = "La T4 está calculando otra ronda. Vuelva a intentarlo cuando termine."
+LIMIT_MESSAGE = "La GPU está calculando otra ronda. Vuelva a intentarlo cuando termine."
 KEY = re.compile(r"Bearer ([a-f0-9]{64})")
 PUBLIC = re.compile(r"/api/cloud/compute/" + ID + r"(/result)?")
 ANALYSIS = re.compile(r"/api/cloud/analysis/" + ID)
@@ -57,6 +57,7 @@ class Queue:
         self.lock = threading.RLock()
         self.seen = 0
         self.session = None
+        self.gpu = None
         self.starts = []
         with self.db() as db:
             db.execute("CREATE TABLE IF NOT EXISTS jobs (rid TEXT PRIMARY KEY, job TEXT UNIQUE, owner TEXT, fingerprint TEXT, status TEXT, message TEXT, input TEXT, bundle TEXT, updated REAL)")
@@ -84,15 +85,17 @@ class Queue:
     def depart(self, db):
         self.seen=0
         self.session=None
+        self.gpu=None
         db.execute("UPDATE jobs SET status='error',input=NULL,message='La sesión Colab terminó antes de guardar el resultado.',updated=? WHERE status IN ('queued','running')", (time.time(),))
 
     def status(self):
         self.expire()
         with self.lock:
             online = bool(self.seen)
-        return {"protocol":PROTOCOL, "enabled":online, "model":motor.MODEL, "profile":"audiovisual",
+            gpu = self.gpu
+        return {"protocol":PROTOCOL, "enabled":online, "model":motor.MODEL, "profile":"audiovisual", "device":gpu,
                 "modalities":["text","audio","video"], "license":"CC BY-NC 4.0", "engine":"colab",
-                "message":"T4 de Google Colab preparada para el taller." if online else "La T4 está apagada. El docente puede iniciar la sesión en Colab.",
+                "message":f"{gpu} de Google Colab preparada para el taller." if online else "La GPU está apagada. El docente puede iniciar la sesión en Colab.",
                 "limits":{"maxBytes":MAX_BYTES,"maxSeconds":MAX_SECONDS,"maxText":MAX_CHARS,"maxParallel":1,"retentionSeconds":TTL}}
 
     def lookup(self, db, column, value, owner):
@@ -113,7 +116,7 @@ class Queue:
                 if row["status"]!="error":
                     return compact(row)
             if not self.seen:
-                raise Problem(503,"La T4 del taller está desconectada.")
+                raise Problem(503,"La GPU del taller está desconectada.")
             if db.execute("SELECT 1 FROM jobs WHERE status IN ('queued','running')").fetchone():
                 raise Problem(429,LIMIT_MESSAGE)
             now=time.time()
@@ -122,7 +125,7 @@ class Queue:
                 raise Problem(429,"Se han iniciado seis rondas en la última hora.")
             job=scientific_id(data)
             db.execute("INSERT OR REPLACE INTO jobs VALUES (?,?,?,?,?,?,?,NULL,?)",
-                       (rid,job,owner,fingerprint,"queued","Esperando a la T4 de Colab.",json.dumps(data),now))
+                       (rid,job,owner,fingerprint,"queued","Esperando a la GPU de Colab.",json.dumps(data),now))
             self.starts.append(now)
             return compact(self.lookup(db,"rid",rid,owner))
 
@@ -163,13 +166,18 @@ class Queue:
                 return {"ok":True}
             if not self.session and action!="claim":
                 raise Problem(409,"La sesión dejó de estar vinculada.")
+            if action=="claim":
+                gpu=body.get("gpu","Tesla T4")
+                if gpu not in ("Tesla T4","NVIDIA T4","NVIDIA L4","Test local"):
+                    raise Problem(400,"Acelerador del taller no reconocido.")
+                self.gpu=gpu
             self.session=session
             self.seen=time.time()
             if action=="claim":
                 row=db.execute("SELECT * FROM jobs WHERE status IN ('running','queued') ORDER BY updated LIMIT 1").fetchone()
                 if not row:
                     return {"work":None}
-                db.execute("UPDATE jobs SET status='running',message='Calculando las dos piezas en la T4.' WHERE rid=?",(row["rid"],))
+                db.execute("UPDATE jobs SET status='running',message='Calculando las dos piezas en la GPU.' WHERE rid=?",(row["rid"],))
                 return {"work":json.loads(row["input"]),"job":row["job"]}
             if action=="pulse":
                 return {"ok":True}
@@ -184,7 +192,7 @@ class Queue:
             bundle=body.get("bundle")
             if bundle is None:
                 db.execute("UPDATE jobs SET status='error',message=?,input=NULL,updated=? WHERE rid=?",
-                           ("La T4 no pudo procesar estas piezas. Compruebe sus pistas y duración.",time.time(),rid))
+                           ("La GPU no pudo procesar estas piezas. Compruebe sus pistas y duración.",time.time(),rid))
             else:
                 input_data=json.loads(row["input"])
                 if not isinstance(bundle,dict) or bundle.get("format")!="neuro-n.resultado-tribe" or bundle.get("version")!=1 or not isinstance(bundle.get("views"),list) or len(bundle["views"])>24:
